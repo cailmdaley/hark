@@ -141,6 +141,7 @@ class Source:
         self.pad_before_jump = False  # voice places the retained sleep gap before resumed audio
         self.jump_clock = None  # (resumed sample index, wall origin) for voice
         self.jump_prefix = None  # (queued pre-sleep samples, their last arrival observation)
+        self.rebases = []  # (offset in the last drain's output, anchor from there on) where it skipped
 
     def start(self):
         self.anchor = self.last_audio = time.time()
@@ -185,6 +186,7 @@ class Source:
             raise self.error
         blocks, got = [], 0
         jumped = False
+        self.rebases = []
         while got < limit:
             try:
                 with self.queue_lock:
@@ -205,6 +207,7 @@ class Source:
                     self.anchor += skipped
                     self.jump += skipped
                     jumped = True
+                    self.rebases.append((self.jump_prefix[0], self.anchor))
                     self.jump_clock = (self.delivered + got,
                                        arrived - (self.delivered + got + block.size) / SAMPLE_RATE)
                     log(f"{self.name}: device clock skipped {skipped:.0f} s (system sleep?)")
@@ -222,6 +225,7 @@ class Source:
                 self.anchor += skipped / SAMPLE_RATE
                 self.jump += skipped / SAMPLE_RATE
                 jumped = True
+                self.rebases.append((got, self.anchor))
                 behind -= skipped
                 log(f"{self.name}: wall clock ran {skipped / SAMPLE_RATE:.0f} s ahead of the audio "
                     "(system sleep?); skipping the gap")

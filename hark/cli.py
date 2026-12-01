@@ -13,10 +13,19 @@
     hark recover [--status] [--session PATH]
                                             transcribe the speech said while the mic was paused
     hark processes                          list CoreAudio processes and their input flags
+    hark ring status [--json]               what the 24-hour audio ring holds
+    hark ring recover (--since 90m | --from 08:58 [--to 10:16]) [--channels mic,system]
+                      [-o OUT | --export-wav DIR]
+                                            transcribe any window of the last 24 hours offline
 
-Live capture keeps no audio by default; --keep-audio saves each track beside the
-transcript as <stem>.mic.wav and <stem>.system.wav (or <stem>.phone.wav) (16 kHz mono
-16-bit PCM, t = 0 at the track's first sample, replayable with --file). At startup, saved audio under
+Every live session records each source's raw audio (mic, system, phone) into its own
+channel of a 24-hour ring, ~/.hark/ring/<channel>/ (16 kHz mono OGG/Opus), before any
+mute or system-audio pause: those decide what is transcribed live, never what is recorded.
+Stopping hark keeps the ring; see hark/ring.py.
+
+--keep-audio also saves each track as transcribed beside the transcript as
+<stem>.mic.wav and <stem>.system.wav (or <stem>.phone.wav) (16 kHz mono 16-bit PCM,
+t = 0 at the track's first sample, replayable with --file). At startup, saved audio under
 ~/.hark/meetings and ~/.hark/sessions older than 14 days is deleted; transcripts
 are kept.
 
@@ -50,6 +59,7 @@ from .masking import MaskPolicy
 from .mirror import TranscriptMirror
 from .pause import (DEFAULT_PAUSE_FOR, CoreAudioProcesses, ManualPause, MicGate, PauseMonitor,
                     parse_patterns)
+from .ring import AudioRing
 from .transcript import Sink, Track, flush_tracks, load_models, numbered
 
 HOME = Path(os.environ.get("HARK_DIR", Path.home() / ".hark")).expanduser().resolve()
@@ -237,6 +247,10 @@ def main(argv=None):
         return _manual_pause(argv)
     if argv and argv[0] == "recover":
         return _recover(argv)
+    if argv and argv[0] == "ring":
+        from .ring import main as ring_main
+
+        return ring_main(argv[1:], HOME)
     if argv and argv[0] == "processes":
         ap = argparse.ArgumentParser(prog="hark processes", description="List CoreAudio process objects")
         ap.parse_args(argv[1:])
@@ -398,6 +412,7 @@ def main(argv=None):
         deduper = EchoDeduper(report=log)
     pause_monitor = None
     held = None
+    ring = None
     partial = None
     mirror_complete = True
     tracks_by_name = {}
@@ -422,10 +437,13 @@ def main(argv=None):
             samples = np.zeros(0, np.float32)
             run_clock = isinstance(track, VoiceTrack)
             heard = src.heard if run_clock else None
+            anchor = src.anchor
             try:
                 samples = src.drain(limit=float("inf") if final else SAMPLE_RATE // 2)
             except Exception as error:
                 errors.append(error)
+            if ring:
+                ring.feed(src.name, samples, anchor, getattr(src, "rebases", ()))  # raw: before any gate or AEC
             jump = getattr(src, "take_jump", float)()
             if jump:
                 if run_clock:
@@ -605,6 +623,8 @@ def main(argv=None):
                 _pause_events(pause_monitor, sink)
                 held = HeldSpeech(out, HOME, transcribe_file(args.ear, refiner is not None, args.lang),
                                   launch=args.launch, track="phone" if args.phone else "mic")
+            if live and not stop.is_set():
+                ring = AudioRing(HOME)
             capture_started = time.monotonic()
             for src, track in tracks:
                 if stop.is_set():
@@ -654,6 +674,8 @@ def main(argv=None):
                     _pause_events(pause_monitor, sink)
                 if held:
                     held.poll(sink)
+                if ring:
+                    ring.poll()
                 if run_quiet:
                     gap = run_quiet.read()
                     for track in all_tracks:
@@ -726,6 +748,8 @@ def main(argv=None):
                     raise finish_error
             finally:
                 try:
+                    if ring:
+                        ring.close()
                     for recorder in recorders.values():
                         recorder.close()
                     if args.ear == "gradium":

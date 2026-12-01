@@ -229,6 +229,10 @@ hark resume --system                       # restore system audio
 hark recover [--session PATH]              # transcribe what was said while the mic was paused
 hark recover --status                      # show how much muted speech the session holds
 hark processes                             # list CoreAudio process objects and input flags
+hark ring status [--json]                  # what the 24-hour audio ring holds, per channel
+hark ring recover --since 90m              # transcribe the last 90 minutes from the ring
+hark ring recover --from 08:58 --to 10:16 --channels mic,system [-o OUT]
+hark ring recover --since 10m --export-wav DIR   # write DIR/<channel>.wav instead
 ```
 
 Enrollment needs at least 5 s of audio; the voiceprint and the clip it came from (`<name>.wav`) live in `~/.hark/voices/`.
@@ -269,9 +273,25 @@ Stopping the recording process closes a recovery in progress with the words it h
 Holding is a by-product, like saved audio: a disk error stops new holding, logged once, and never the capture, and what was already held can still be recovered.
 Pauses from a dictation app are not held.
 
+## The audio ring
+
+Every live session records each source's raw audio into its own channel of a 24-hour ring: `~/.hark/ring/mic/`, `~/.hark/ring/system/`, `~/.hark/ring/phone/` (mode `0700`), as 16 kHz mono OGG/Opus segments of two minutes, each named by the wall-clock time of its first sample (`<Unix ms>-<pid>-<seq>.ogg`).
+The ring receives samples as the devices deliver them, before the mute gates, echo cancellation and the system-audio pause: pausing the mic, a dictation app's mute, or voice mode without `--system-audio` changes what is transcribed and reaches the transcript, never what is recorded.
+On macOS with system-audio permission, hark always taps system audio (it is the echo-cancellation reference), so a call is recorded whether or not its audio is being transcribed.
+
+Segments that ended more than 24 hours ago are deleted, then the oldest until the ring fits in 2 GB, when hark starts and whenever a segment closes; stopping or restarting hark keeps the ring.
+Speech is about 3 KB/s per channel and silence about 0.3 KB/s, so a day of mic and system audio typically takes 150–250 MB.
+`HARK_RING_RETENTION_SEC`, `HARK_RING_MAX_BYTES` and `HARK_RING_SEGMENT_SEC` override the window, the cap and the segment length.
+A disk error stops the ring for the session, logged once, and never capture.
+
+`hark ring recover` takes a window as `--since 90m` (or `2h`, `1h30m`, `45s`), or `--from` and `--to` (default: now) as `HH:MM[:SS]` (the most recent such time, so `--from 23:30` after midnight means yesterday) or ISO-8601 (`2026-12-01T08:58`).
+It lays each channel (`--channels`, default every channel with audio in the window) on one sample-aligned timeline, silence where nothing was recorded, and transcribes it in its own process with the models a live session uses: with mic and system both present, the mic is echo-cancelled against system audio (`--no-aec` skips that), speakers share one slot namespace, and enrolled voices name slots as live.
+Every line carries the time it was said. The transcript goes to `~/.hark/sessions/<start>_recovered.txt` (or `-o OUT`) and to stdout; the live session, `current.txt` and `meeting.json` are untouched.
+A window ending in the last two minutes first asks a live session to close its open segments (`~/.hark/ring/.flush`), so the recovery reaches the present.
+
 ## Saved audio
 
-hark keeps no audio by default: transcripts are the record. With `--keep-audio`, a live session saves each captured track beside the transcript as 16 kHz mono 16-bit WAV: `<stem>.mic.wav` and, when system audio is enabled, `<stem>.system.wav`.
+Transcripts are the record a session keeps beside itself; the ring above holds the raw audio for a day. With `--keep-audio`, a live session saves each captured track beside the transcript as 16 kHz mono 16-bit WAV: `<stem>.mic.wav` and, when system audio is enabled, `<stem>.system.wav`.
 Mic-only fallback saves only the mic; `--phone` saves `<stem>.phone.wav` instead.
 Each file holds the full source track from its first sample.
 The local models receive those samples directly; Gradium receives gated spans of them, while its utterance offsets still index the complete WAV. JSONL `start`/`end` times are seconds into these files. Live input is padded to hold the wall clock, so the files stay aligned with real time even when a device stalls.
@@ -330,5 +350,6 @@ To stop the recording cleanly, send one SIGINT, SIGTERM or SIGHUP to `pid`.
 | Variable | |
 |---|---|
 | `HARK_DIR` | moves `~/.hark` (sessions, voices, manual mic-pause state, `current.txt`, `meeting.json`) |
+| `HARK_RING_RETENTION_SEC`, `HARK_RING_MAX_BYTES`, `HARK_RING_SEGMENT_SEC` | the audio ring's window (86400), size cap (2 GiB) and segment length (120) |
 | `HARK_AUDIOTEE` | path to the audiotee binary, if not `bin/audiotee` in the checkout |
 | `GRADIUM_API_KEY` | Gradium API key; takes precedence over `~/.config/hark/gradium.key` |
