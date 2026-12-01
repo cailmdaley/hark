@@ -13,7 +13,7 @@ import pytest
 from hark import ring
 from hark.capture import SAMPLE_RATE, Source
 from hark.pause import ManualPause, PauseMonitor
-from hark.ring import AudioRing, extract, parse_duration, parse_time, prune, segments, window
+from hark.ring import AudioRing, parse_duration, parse_time, prune, segments, timelines, window
 
 T = 1_700_000_000.0
 
@@ -37,6 +37,18 @@ def clock(monkeypatch):
     now = [T]
     monkeypatch.setattr("time.time", lambda: now[0])
     return now
+
+
+def extract(root, start, end, names=None, block=777):
+    """Every timeline read to its end, in odd-sized blocks that straddle segment edges."""
+    out = {}
+    for name, timeline in timelines(root, start, end, names).items():
+        parts = []
+        while timeline.position < timeline.size:
+            parts.append(timeline.read(block))
+        timeline.close()
+        out[name] = np.concatenate(parts)
+    return out
 
 
 def feed_chunks(r, channel, audio, wall, step=SAMPLE_RATE // 2):
@@ -111,7 +123,7 @@ def test_a_sleep_inside_a_drain_splits_the_segment_at_the_resumed_audio(tmp_path
     audio = extract(tmp_path / "ring", T, T + 103)["mic"]
     assert similar(audio[:SAMPLE_RATE], before) > 0.99
     assert similar(audio[101 * SAMPLE_RATE:102 * SAMPLE_RATE], after) > 0.99
-    assert np.abs(audio[2 * SAMPLE_RATE:100 * SAMPLE_RATE]).max() < 1e-3  # recorded padding is silence
+    assert not audio[2 * SAMPLE_RATE:100 * SAMPLE_RATE].any()  # recorded padding reads back as exact zeros
 
 
 def test_retention_prunes_at_startup_and_rotation_but_never_an_open_segment_or_on_stop(tmp_path, clock):
@@ -188,7 +200,7 @@ def test_a_ring_that_cannot_write_logs_once_and_never_raises(tmp_path, clock, ca
     assert capsys.readouterr().err.count("ring: stopped recording") == 1
 
 
-def live_voice(tmp_path, monkeypatch, mic_audio, system_audio, unwritable=False):
+def live_voice(tmp_path, monkeypatch, mic_audio, system_audio, unwritable=False, options=()):
     """Run `hark --voice` (system audio paused) with the mic paused by hand throughout."""
     from hark import aec, cli
 
@@ -269,7 +281,7 @@ def live_voice(tmp_path, monkeypatch, mic_audio, system_audio, unwritable=False)
     monkeypatch.setattr("hark.live_voice.load_refiner", lambda **kwargs: None)
     monkeypatch.setattr(aec, "EchoCanceller", Aec)
     out = tmp_path / "voice.txt"
-    cli.main(["--voice", "--ear", "local", "--launch", "test", "-o", str(out)])
+    cli.main(["--voice", "--ear", "local", "--launch", "test", "-o", str(out), *options])
     return out, {name: np.concatenate(parts) for name, parts in fed.items()}
 
 
@@ -282,7 +294,8 @@ def test_voice_with_system_audio_off_records_both_raw_channels_and_transcribes_n
     # Routing: the paused system track and the hand-paused mic reach their tracks as silence.
     assert fed["system"].size == system.size and not fed["system"].any()
     assert fed["mic"].size == mic.size and not fed["mic"].any()
-    assert json.loads((tmp_path / "meeting.json").read_text())["system_audio"] is False
+    meeting = json.loads((tmp_path / "meeting.json").read_text())
+    assert meeting["system_audio"] is False and meeting["ring"] is True
     assert not [line for line in out.read_text().splitlines() if not line.startswith("#")]
 
     # Recording: both raw channels are in the ring on the session's clock.
@@ -427,3 +440,260 @@ def test_status_reports_each_channel(tmp_path, clock, capsys, monkeypatch):
     assert cli.main(["ring", "status"]) == 0
     text = capsys.readouterr().out
     assert text.startswith("mic ") and "total" in text
+
+
+def reference(root, start, end):
+    """Each channel decoded whole and laid on the window: what streaming must reproduce exactly."""
+    import soundfile as sf
+
+    from hark.capture import on_pcm16_grid
+
+    out = {}
+    for name, timeline in timelines(root, start, end).items():
+        audio = np.zeros(timeline.size, np.float32)
+        for at, path, _ in timeline.pending:
+            data = sf.read(str(path), dtype="float32")[0]
+            skip = max(0, -at)
+            piece = data[skip:skip + timeline.size - max(at, 0)]
+            audio[max(at, 0):max(at, 0) + piece.size] = piece
+        out[name] = on_pcm16_grid(audio)
+    return out
+
+
+def test_streamed_reads_match_the_whole_window_with_bounded_reads(tmp_path, clock, monkeypatch):
+    import soundfile as sf
+
+    r = AudioRing(tmp_path, segment_sec=1)
+    feed_chunks(r, "mic", tone(3.3, 440), T + 0.37)
+    feed_chunks(r, "mic", tone(1.2, 660), T + 6.01)
+    feed_chunks(r, "system", tone(2.5, 300), T + 1)
+    r.close()
+    start, end = T, T + 8.5
+    expected = reference(tmp_path / "ring", start, end)
+    reads, real_read = [], sf.SoundFile.read
+
+    def bounded(self, frames=-1, *args, **kwargs):
+        reads.append(frames)
+        return real_read(self, frames, *args, **kwargs)
+
+    monkeypatch.setattr(sf.SoundFile, "read", bounded)
+    for block in (1, 777, 16000, 3 * 16000):
+        reads.clear()
+        got = extract(tmp_path / "ring", start, end, block=block)
+        assert got.keys() == expected.keys()
+        for name in got:
+            assert got[name].size == round((end - start) * SAMPLE_RATE)
+            assert np.array_equal(got[name], expected[name])
+        assert 0 < max(reads) <= max(block, ring.BLOCK)  # never a whole segment or window
+
+
+def test_export_streams_exact_private_wavs(tmp_path, clock, monkeypatch):
+    from hark import cli
+
+    monkeypatch.setattr(cli, "HOME", tmp_path)
+    r = AudioRing(tmp_path, segment_sec=1)
+    feed_chunks(r, "mic", tone(2.5), T + 0.5)
+    feed_chunks(r, "system", tone(1, 300), T + 3)
+    r.close()
+    expected = reference(tmp_path / "ring", T, T + 5)
+    out = tmp_path / "export"
+    iso = lambda t: datetime.fromtimestamp(t).isoformat()  # noqa: E731
+    assert cli.main(["ring", "recover", "--from", iso(T), "--to", iso(T + 5), "--export-wav", str(out)]) == 0
+    assert oct(out.stat().st_mode & 0o777) == "0o700"
+    for name in ("mic", "system"):
+        path = out / f"{name}.wav"
+        assert oct(path.stat().st_mode & 0o777) == "0o600"
+        assert np.array_equal(read_wav(path), expected[name])
+
+
+def test_recovery_streams_through_real_aec_in_bounded_blocks(tmp_path, clock, monkeypatch):
+    pytest.importorskip("livekit.rtc")
+    from hark import cli, transcript
+    from hark.aec import LOOKAHEAD
+
+    monkeypatch.setattr(cli, "HOME", tmp_path)
+    r = AudioRing(tmp_path, segment_sec=1)
+    feed_chunks(r, "mic", tone(4, 440, 0.2), T)
+    feed_chunks(r, "system", tone(4, 300, 0.2), T)
+    r.close()
+    fed = {}
+
+    class Track:
+        def __init__(self, name, *args, **kwargs):
+            self.name = name
+            fed[name] = []
+
+        def feed(self, samples, final=False):
+            fed[self.name].append((samples.size, final))
+
+    monkeypatch.setattr(transcript, "Track", Track)
+    monkeypatch.setattr(transcript, "load_models", lambda *_: (None, None))
+    monkeypatch.setattr(transcript, "flush_tracks", lambda *_, **__: [])
+    monkeypatch.setattr(cli, "_default_ear", lambda: "local")
+    iso = lambda t: datetime.fromtimestamp(t).isoformat()  # noqa: E731
+    assert cli.main(["ring", "recover", "--from", iso(T), "--to", iso(T + 4), "-o", str(tmp_path / "x.txt")]) == 0
+    for name in ("mic", "system"):
+        assert sum(size for size, _ in fed[name]) == 4 * SAMPLE_RATE  # the whole timeline, AEC included
+        assert max(size for size, final in fed[name] if not final) <= ring.BLOCK
+    assert max(size for size, final in fed["mic"] if final) <= LOOKAHEAD + ring.BLOCK
+
+
+def test_recovered_system_speakers_are_never_named_me(tmp_path, clock, monkeypatch):
+    from hark import cli, transcript, voice
+
+    monkeypatch.setattr(cli, "HOME", tmp_path)
+    (tmp_path / "voices").mkdir()
+    np.save(tmp_path / "voices" / "me.npy", np.ones(4, np.float32))
+    r = AudioRing(tmp_path)
+    feed_chunks(r, "system", tone(1), T)
+    r.close()
+    seen = []
+
+    class Matcher:
+        def __init__(self, voices, sink, name_tracks=None):
+            seen.append(name_tracks)
+
+    class Track:
+        def __init__(self, name, *args, **kwargs):
+            self.name = name
+
+        def feed(self, samples, final=False):
+            pass
+
+    monkeypatch.setattr(voice, "VoiceMatcher", Matcher)
+    monkeypatch.setattr(transcript, "Track", Track)
+    monkeypatch.setattr(transcript, "load_models", lambda *_: (None, None))
+    monkeypatch.setattr(transcript, "flush_tracks", lambda *_, **__: [])
+    monkeypatch.setattr(cli, "_default_ear", lambda: "local")
+    iso = lambda t: datetime.fromtimestamp(t).isoformat()  # noqa: E731
+    assert cli.main(["ring", "recover", "--from", iso(T), "--to", iso(T + 1), "--channels", "system",
+                     "-o", str(tmp_path / "x.txt")]) == 0
+    assert seen == [{"me": {"mic"}}]
+
+
+@pytest.mark.parametrize("name,value,attribute,expected", [
+    ("HARK_RING_SEGMENT_SEC", "abc", "segment_sec", ring.SEGMENT_SEC),
+    ("HARK_RING_SEGMENT_SEC", "0", "segment_sec", ring.SEGMENT_SEC),
+    ("HARK_RING_SEGMENT_SEC", "0.2", "segment_sec", 1),
+    ("HARK_RING_RETENTION_SEC", "-5", "retention_sec", ring.RETENTION_SEC),
+    ("HARK_RING_RETENTION_SEC", "inf", "retention_sec", ring.RETENTION_SEC),
+    ("HARK_RING_MAX_BYTES", "lots", "max_bytes", ring.MAX_BYTES),
+    ("HARK_RING_MAX_BYTES", "1000", "max_bytes", 1000),
+])
+def test_bad_settings_warn_and_fall_back(tmp_path, clock, monkeypatch, capsys, name, value, attribute, expected):
+    monkeypatch.setenv(name, value)
+    r = AudioRing(tmp_path)
+    assert r.ready and getattr(r, attribute) == expected
+    warned = capsys.readouterr().err.count(f"ring: ignoring {name}")
+    assert warned == (0 if value in {"0.2", "1000"} else 1)
+    r.close()
+
+
+def test_an_explicit_zero_is_not_silently_the_default(tmp_path, clock, capsys):
+    r = AudioRing(tmp_path, segment_sec=0, retention_sec=0)
+    assert r.segment_sec == ring.SEGMENT_SEC and r.retention_sec == ring.RETENTION_SEC
+    assert capsys.readouterr().err.count("ring: ignoring") == 2
+
+
+def test_ring_directories_and_segments_are_private(tmp_path, clock):
+    (tmp_path / "ring" / "mic").mkdir(parents=True, mode=0o755)
+    (tmp_path / "ring").chmod(0o755)
+    (tmp_path / "ring" / "mic").chmod(0o755)
+    os.umask(old := os.umask(0o022))
+    r = AudioRing(tmp_path)
+    feed_chunks(r, "mic", tone(1), T)
+    r.close()
+    assert oct((tmp_path / "ring").stat().st_mode & 0o777) == "0o700"
+    assert oct((tmp_path / "ring" / "mic").stat().st_mode & 0o777) == "0o700"
+    (segment,) = segments(tmp_path / "ring" / "mic")
+    assert oct(segment.path.stat().st_mode & 0o777) == "0o600"
+
+
+@pytest.mark.parametrize("off", [["--no-ring"], "env"])
+def test_the_ring_can_be_turned_off(tmp_path, monkeypatch, off):
+    if off == "env":
+        monkeypatch.setenv("HARK_RING", "0")
+    out, fed = live_voice(tmp_path, monkeypatch, tone(1), tone(1, 700), options=off if off != "env" else ())
+    assert fed["mic"].size == SAMPLE_RATE
+    assert not (tmp_path / "ring").exists()
+    assert json.loads((tmp_path / "meeting.json").read_text())["ring"] is False
+
+
+def test_a_failed_drain_writes_no_empty_segment(tmp_path, clock):
+    class Device(Source):
+        def _open(self):
+            pass
+
+    src = Device("mic")
+    src.start()
+    src.rebases = [(800, src.anchor + 50)]  # left over from an earlier drain
+    src.error = RuntimeError("tap died")
+    with pytest.raises(RuntimeError):
+        src.drain()
+    assert src.rebases == []
+    r = AudioRing(tmp_path)
+    r.feed("mic", np.zeros(0, np.float32), T, [(800, T + 50)])  # a stale rebase past an empty chunk
+    r.close()
+    assert not (tmp_path / "ring" / "mic").exists()
+
+
+def test_durations_need_units_after_the_first_and_offsets_are_kept():
+    with pytest.raises(ValueError):
+        parse_duration("1h30")
+    assert parse_duration("90") == 90
+    now = datetime(2026, 12, 1, 10, 30)
+    # 01:30 happened twice in New York on 2026-11-01; the offset says which.
+    first = parse_time("2026-11-01T01:30-04:00", now).timestamp()
+    second = parse_time("2026-11-01T01:30-05:00", now).timestamp()
+    assert second - first == 3600
+    assert first == datetime.fromisoformat("2026-11-01T05:30+00:00").timestamp()
+    assert window(now, start="2026-11-01T01:30-04:00", end="2026-11-01T01:30-05:00") == (first, second)
+
+
+def test_unknown_or_empty_channels_are_refused(tmp_path, clock, monkeypatch, capsys):
+    from hark import cli
+
+    monkeypatch.setattr(cli, "HOME", tmp_path)
+    r = AudioRing(tmp_path)
+    feed_chunks(r, "mic", tone(1), T)
+    r.close()
+    iso = lambda t: datetime.fromtimestamp(t).isoformat()  # noqa: E731
+    for channels, message in (("mic,sytem", "no channel sytem in the ring (it has: mic)"),
+                              ("mic,", "--channels has an empty name")):
+        with pytest.raises(SystemExit) as error:
+            cli.main(["ring", "recover", "--from", iso(T), "--to", iso(T + 1), "--channels", channels,
+                      "--export-wav", str(tmp_path / "x")])
+        assert error.value.code == 2 and message in capsys.readouterr().err
+
+
+def test_a_second_recovery_gets_its_own_transcript(tmp_path, clock, monkeypatch):
+    from hark import cli, transcript
+    from hark.transcript import Utterance
+
+    monkeypatch.setattr(cli, "HOME", tmp_path)
+    r = AudioRing(tmp_path)
+    feed_chunks(r, "mic", tone(1), T)
+    r.close()
+
+    class Track:
+        def __init__(self, name, *args, **kwargs):
+            self.name = name
+
+        def feed(self, samples, final=False):
+            pass
+
+    def flush(tracks, force=False):
+        return [Utterance(t.name, "S1", 0, 1, t.t0, "hello") for t in tracks] if force else []
+
+    monkeypatch.setattr(transcript, "Track", Track)
+    monkeypatch.setattr(transcript, "load_models", lambda *_: (None, None))
+    monkeypatch.setattr(transcript, "flush_tracks", flush)
+    monkeypatch.setattr(cli, "_default_ear", lambda: "local")
+    iso = lambda t: datetime.fromtimestamp(t).isoformat()  # noqa: E731
+    for _ in range(2):
+        assert cli.main(["ring", "recover", "--from", iso(T), "--to", iso(T + 1)]) == 0
+    stem = cli._session_path(datetime.fromtimestamp(T), "recovered")
+    second = stem.with_name(f"{stem.stem}_2.txt")
+    for path in (stem, second):
+        assert [line for line in path.read_text().splitlines() if not line.startswith("#")][0].endswith("hello")
+        assert path.read_text().count("hello") == 1

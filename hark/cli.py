@@ -21,7 +21,7 @@
 Every live session records each source's raw audio (mic, system, phone) into its own
 channel of a 24-hour ring, ~/.hark/ring/<channel>/ (16 kHz mono OGG/Opus), before any
 mute or system-audio pause: those decide what is transcribed live, never what is recorded.
-Stopping hark keeps the ring; see hark/ring.py.
+Stopping hark keeps the ring; --no-ring or HARK_RING=0 turns it off; see hark/ring.py.
 
 --keep-audio also saves each track as transcribed beside the transcript as
 <stem>.mic.wav and <stem>.system.wav (or <stem>.phone.wav) (16 kHz mono 16-bit PCM,
@@ -59,7 +59,7 @@ from .masking import MaskPolicy
 from .mirror import TranscriptMirror
 from .pause import (DEFAULT_PAUSE_FOR, CoreAudioProcesses, ManualPause, MicGate, PauseMonitor,
                     parse_patterns)
-from .ring import AudioRing
+from .ring import AudioRing, enabled as ring_enabled
 from .transcript import Sink, Track, flush_tracks, load_models, numbered
 
 HOME = Path(os.environ.get("HARK_DIR", Path.home() / ".hark")).expanduser().resolve()
@@ -77,14 +77,14 @@ class MeetingLifecycle:
     }
 
     def __init__(self, *, title, started, transcript, mirror, launch=None, phone=None, ear="local",
-                 system_audio=False, kind="meeting"):
+                 system_audio=False, kind="meeting", ring=False):
         self.path = HOME / "meeting.json"
         self.lock = threading.Lock()
         self.data = {
             "pid": os.getpid(), "phase": "loading", "title": title,
             "started": started, "transcript": transcript, "mirror": mirror,
             "launch": launch, "phone": phone, "error": None,
-            "system_audio": system_audio, "kind": kind,
+            "system_audio": system_audio, "kind": kind, "ring": ring,
             "ear": {"name": ear, "seconds": 0.0, "credits_left": None},
         }
         self._write()
@@ -321,6 +321,8 @@ def main(argv=None):
     ap.add_argument("--launch", help="launcher's id for this recording, echoed into meeting.json")
     ap.add_argument("--keep-audio", dest="save_audio", action="store_true",
                     help="keep the live tracks as <stem>.<track>.wav beside the transcript")
+    ap.add_argument("--no-ring", dest="ring", action="store_false",
+                    help="don't record raw audio into the 24-hour ring (also HARK_RING=0)")
     args = ap.parse_args(argv)
     if args.voice and (args.room or args.call or args.mic_only or args.file):
         ap.error("--voice can only be combined with --phone, not another capture mode")
@@ -360,6 +362,7 @@ def main(argv=None):
     out = (args.out.with_suffix(".txt").expanduser().resolve() if args.out
            else _session_path(now, args.title))
     live = not bool(args.file)
+    recording = live and args.ring and ring_enabled()
     system_audio = not (args.room or args.phone or args.file) and _system_capture_available()
     system_paused = system_audio and (args.mic_only or (args.voice and not args.system_audio))
     phone_socket = HOME / "phone.sock" if args.phone else None
@@ -371,6 +374,7 @@ def main(argv=None):
         mirror=f"{mirror_target[0]}:{mirror_target[1]}" if mirror_target else None,
         launch=args.launch, phone=str(phone_socket) if phone_socket else None, ear=args.ear,
         system_audio=system_audio and not system_paused, kind="voice" if args.voice else "meeting",
+        ring=recording,
     ) if _owns_meeting(args, out) else None)
     stop = threading.Event()
     watcher = None
@@ -623,7 +627,7 @@ def main(argv=None):
                 _pause_events(pause_monitor, sink)
                 held = HeldSpeech(out, HOME, transcribe_file(args.ear, refiner is not None, args.lang),
                                   launch=args.launch, track="phone" if args.phone else "mic")
-            if live and not stop.is_set():
+            if recording and not stop.is_set():
                 ring = AudioRing(HOME)
             capture_started = time.monotonic()
             for src, track in tracks:
@@ -664,7 +668,8 @@ def main(argv=None):
                 sink.poll_names()
                 if lifecycle:
                     lifecycle.update(system_audio=(system_audio and
-                                                   not pause_monitor.system_manual.read()))
+                                                   not pause_monitor.system_manual.read()),
+                                     ring=bool(ring and ring.ready))
                 if args.ear == "gradium":
                     ear_notices()
                     if lifecycle and time.monotonic() >= ear_beat:

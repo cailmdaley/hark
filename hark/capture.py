@@ -182,11 +182,11 @@ class Source:
 
     def drain(self, limit=2 * SAMPLE_RATE):
         """Samples since the last call, up to about `limit`, padded to the wall clock."""
+        self.rebases = []
         if self.error and self.queue.empty():
             raise self.error
         blocks, got = [], 0
         jumped = False
-        self.rebases = []
         while got < limit:
             try:
                 with self.queue_lock:

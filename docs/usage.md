@@ -210,6 +210,7 @@ The [format contract](format.md) defines the text and JSONL records.
 | `--gap SECONDS` | meeting `3`, voice `5` | silence that ends a meeting turn or a voice speech run, plus model drain time |
 | `--speaker-mask` | `exclusive` | local-ear speakers that hear a frame two speakers share; see [how it works](how-it-works.md#speaker-masks) |
 | `--keep-audio` | off | save each track as `<stem>.<track>.wav` |
+| `--no-ring` | off | don't record raw audio into the 24-hour ring |
 | `--pause-for PATTERNS` | `aquavoice,aqua-voice` | pause the mic while a matching CoreAudio process captures input; give comma-separated bundle-ID substrings or `none` |
 | `--mirror HOST:PATH` | | also append the transcript to a file on another machine over SSH |
 | `--launch ID` | | a launcher's id, echoed into `meeting.json` |
@@ -281,12 +282,14 @@ On macOS with system-audio permission, hark always taps system audio (it is the 
 
 Segments that ended more than 24 hours ago are deleted, then the oldest until the ring fits in 2 GB, when hark starts and whenever a segment closes; stopping or restarting hark keeps the ring.
 Speech is about 3 KB/s per channel and silence about 0.3 KB/s, so a day of mic and system audio typically takes 150–250 MB.
-`HARK_RING_RETENTION_SEC`, `HARK_RING_MAX_BYTES` and `HARK_RING_SEGMENT_SEC` override the window, the cap and the segment length.
+`HARK_RING_RETENTION_SEC`, `HARK_RING_MAX_BYTES` and `HARK_RING_SEGMENT_SEC` override the window, the cap and the segment length; a value that isn't a positive number is logged and the default kept.
+`--no-ring` or `HARK_RING=0` turns the ring off for a session; `meeting.json` says whether it is recording (`"ring": true`).
+Ring directories are mode `0700` and segments `0600`.
 A disk error stops the ring for the session, logged once, and never capture.
 
 `hark ring recover` takes a window as `--since 90m` (or `2h`, `1h30m`, `45s`), or `--from` and `--to` (default: now) as `HH:MM[:SS]` (the most recent such time, so `--from 23:30` after midnight means yesterday) or ISO-8601 (`2026-12-01T08:58`).
-It lays each channel (`--channels`, default every channel with audio in the window) on one sample-aligned timeline, silence where nothing was recorded, and transcribes it in its own process with the models a live session uses: with mic and system both present, the mic is echo-cancelled against system audio (`--no-aec` skips that), speakers share one slot namespace, and enrolled voices name slots as live.
-Every line carries the time it was said. The transcript goes to `~/.hark/sessions/<start>_recovered.txt` (or `-o OUT`) and to stdout; the live session, `current.txt` and `meeting.json` are untouched.
+It streams each channel (`--channels`, default every channel with audio in the window; an unknown name is an error) on one sample-aligned timeline, silence where nothing was recorded, in half-second blocks, so memory stays flat however long the window, and transcribes it in its own process with the models a live session uses: with mic and system both present, the mic is echo-cancelled against system audio (`--no-aec` skips that), speakers share one slot namespace, and enrolled voices name slots as live.
+Every line carries the time it was said. The transcript goes to `~/.hark/sessions/<start>_recovered.txt`, or `_2`, `_3`… when that exists (or `-o OUT`) and to stdout; the live session, `current.txt` and `meeting.json` are untouched.
 A window ending in the last two minutes first asks a live session to close its open segments (`~/.hark/ring/.flush`), so the recovery reaches the present.
 
 ## Saved audio
@@ -350,6 +353,7 @@ To stop the recording cleanly, send one SIGINT, SIGTERM or SIGHUP to `pid`.
 | Variable | |
 |---|---|
 | `HARK_DIR` | moves `~/.hark` (sessions, voices, manual mic-pause state, `current.txt`, `meeting.json`) |
+| `HARK_RING` | `0` turns the 24-hour audio ring off |
 | `HARK_RING_RETENTION_SEC`, `HARK_RING_MAX_BYTES`, `HARK_RING_SEGMENT_SEC` | the audio ring's window (86400), size cap (2 GiB) and segment length (120) |
 | `HARK_AUDIOTEE` | path to the audiotee binary, if not `bin/audiotee` in the checkout |
 | `GRADIUM_API_KEY` | Gradium API key; takes precedence over `~/.config/hark/gradium.key` |

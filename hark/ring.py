@@ -7,22 +7,24 @@ never what is recorded. Segments are 16 kHz mono OGG/Opus files named
 `<start ms>-<pid>-<seq>.ogg`, `start ms` the wall-clock time of the segment's first sample
 in Unix milliseconds. A sample's wall time is its source's padded timeline
 (`Source.anchor` plus its index), the clock transcript times use. A segment's length is
-its frame count, so the ring keeps no index.
+its frame count, so the ring keeps no index. Directories are mode 0700 and segments 0600.
 
 A segment closes after `segment_sec` (120 s), where the source's wall clock jumps (the
 laptop slept), when `ring/.flush` appears (`hark ring recover` asks so it reads up to the
 present), and when hark stops. Segments that ended more than `retention_sec` (24 h) ago are
 deleted, and then the oldest until all channels fit in `max_bytes` (2 GB), at startup and
 whenever a segment closes; a segment being written is never deleted, and stopping or
-restarting hark keeps the ring. `HARK_RING_SEGMENT_SEC`, `HARK_RING_RETENTION_SEC` and
-`HARK_RING_MAX_BYTES` override the three.
+restarting hark keeps the ring. `HARK_RING_SEGMENT_SEC` (at least 1), `HARK_RING_RETENTION_SEC`
+and `HARK_RING_MAX_BYTES` override the three; a value that isn't a positive number is
+logged and the default kept. `HARK_RING=0` (or `hark --no-ring`) turns the ring off.
 
 The ring is a by-product, like a saved WAV: an error writing it is logged once and stops
 the ring for the session, never capture.
 
-`extract` lays a wall-clock window of each channel onto one sample-aligned array, silence
-where nothing was recorded; `transcribe` runs the window through hark's models offline,
-mic and system echo-cancelled against each other as live, every line at its original time.
+A `Timeline` reads one channel over a wall-clock window block by block, silence where
+nothing was recorded, on the 16-bit grid live samples sit on; `transcribe` streams a window
+through hark's models offline, mic and system echo-cancelled against each other as live,
+every line at its original time. Memory stays bounded whatever the window's length.
 """
 
 import json
@@ -35,18 +37,43 @@ from pathlib import Path
 
 import numpy as np
 
-from .capture import SAMPLE_RATE, log, to_pcm16
+from .capture import SAMPLE_RATE, log, on_pcm16_grid, to_pcm16
 
 SEGMENT_SEC = 120
 RETENTION_SEC = 24 * 3600
 MAX_BYTES = 2 * 1024 ** 3
 JUMP_TOLERANCE = 0.5  # seconds a chunk may start off its segment's end before it opens a new one
 FLUSH_WAIT = 0.5
+BLOCK = SAMPLE_RATE // 2  # samples per block read back
 NAME = re.compile(r"(\d+)-(\d+)-(\d+)\.ogg")
 
 
 def ring_dir(home):
     return Path(home) / "ring"
+
+
+def enabled():
+    return os.environ.get("HARK_RING", "1").strip().lower() not in {"0", "off", "false", "no"}
+
+
+def _private_dir(path):
+    path.mkdir(mode=0o700, parents=True, exist_ok=True)
+    path.chmod(0o700)
+
+
+def _setting(name, given, default, minimum=None):
+    """A positive number from the constructor, else the environment, else the default."""
+    raw = os.environ.get(name) if given is None else given
+    if raw is None:
+        return default
+    try:
+        value = float(raw)
+        if not value > 0 or value == float("inf"):
+            raise ValueError
+    except (TypeError, ValueError):
+        log(f"ring: ignoring {name}={raw!r}, not a positive number; using {default:g}")
+        return default
+    return max(value, minimum) if minimum else value
 
 
 @dataclass
@@ -92,7 +119,8 @@ def prune(root, now, retention_sec=RETENTION_SEC, max_bytes=MAX_BYTES, keep=()):
     keep = set(keep)
     every = sorted((s for channel in channels(root) for s in segments(channel)), key=lambda s: s.start)
     removed = [s for s in every if s.end < now - retention_sec and s.path not in keep]
-    left = [s for s in every if s not in removed]
+    gone = {s.path for s in removed}
+    left = [s for s in every if s.path not in gone]
     total = sum(s.bytes for s in left)
     for s in left:
         if total <= max_bytes:
@@ -112,6 +140,7 @@ class _Open:
         self.path, self.start, self.samples = path, start, 0
         self.file = sf.SoundFile(str(path), mode="w", samplerate=SAMPLE_RATE, channels=1,
                                  format="OGG", subtype="OPUS")
+        path.chmod(0o600)
 
     @property
     def end(self):
@@ -122,11 +151,10 @@ class AudioRing:
     """The live side: one open segment per channel, fed every drained chunk."""
 
     def __init__(self, home, *, segment_sec=None, retention_sec=None, max_bytes=None):
-        env = os.environ.get
         self.root = ring_dir(home)
-        self.segment_sec = segment_sec or float(env("HARK_RING_SEGMENT_SEC", SEGMENT_SEC))
-        self.retention_sec = retention_sec or float(env("HARK_RING_RETENTION_SEC", RETENTION_SEC))
-        self.max_bytes = max_bytes or int(env("HARK_RING_MAX_BYTES", MAX_BYTES))
+        self.segment_sec = _setting("HARK_RING_SEGMENT_SEC", segment_sec, SEGMENT_SEC, minimum=1)
+        self.retention_sec = _setting("HARK_RING_RETENTION_SEC", retention_sec, RETENTION_SEC)
+        self.max_bytes = int(_setting("HARK_RING_MAX_BYTES", max_bytes, MAX_BYTES))
         self.open = {}  # channel -> _Open
         self.index = {}  # channel -> samples fed, the next sample's index on its source's timeline
         self.seq = 0
@@ -134,7 +162,7 @@ class AudioRing:
         self._guard(self._start)
 
     def _start(self):
-        self.root.mkdir(mode=0o700, parents=True, exist_ok=True)
+        _private_dir(self.root)
         self._prune()
 
     def _guard(self, call, *args):
@@ -160,7 +188,7 @@ class AudioRing:
         `rebases` are the (offset in the chunk, new anchor) where the drain skipped wall time."""
         index = self.index.get(channel, 0)
         self.index[channel] = index + samples.size
-        cuts = [(0, anchor), *rebases, (samples.size, None)]
+        cuts = [(0, anchor), *((min(a, samples.size), base) for a, base in rebases), (samples.size, None)]
         for (a, base), (b, _) in zip(cuts, cuts[1:]):
             if b > a:
                 self._guard(self._write, channel, samples[a:b], base + (index + a) / SAMPLE_RATE)
@@ -174,7 +202,7 @@ class AudioRing:
             segment = None
         if segment is None:
             directory = self.root / channel
-            directory.mkdir(mode=0o700, exist_ok=True)
+            _private_dir(directory)
             self.seq += 1
             path = directory / f"{round(wall * 1000)}-{os.getpid()}-{self.seq}.ogg"
             segment = self.open[channel] = _Open(path, wall)
@@ -213,47 +241,115 @@ def request_flush(root, wait=FLUSH_WAIT):
     flush.unlink(missing_ok=True)
 
 
-def extract(root, start, end, names=None):
-    """{channel: float32 samples over [start, end)} for each channel with audio there."""
-    import soundfile as sf
+class _Reader:
+    """A segment decoded forward in requests of at least `BLOCK` frames: libsndfile decodes
+    the last Opus packet differently when asked for only a few frames of it."""
 
-    size = round((end - start) * SAMPLE_RATE)
-    out = {}
+    def __init__(self, at, path, samples):
+        import soundfile as sf
+
+        self.at, self.path, self.samples = at, path, samples
+        self.file = sf.SoundFile(str(path))
+        self.buffer, self.first = np.zeros(0, np.float32), 0  # decoded frames from `first` on
+
+    def frames(self, lo, hi):
+        if not self.first <= lo <= self.first + self.buffer.size:
+            self.file.seek(lo)
+            self.buffer, self.first = np.zeros(0, np.float32), lo
+        while self.first + self.buffer.size < hi:
+            more = self.file.read(max(BLOCK, hi - self.first - self.buffer.size), dtype="float32", always_2d=True)
+            if not more.size:
+                break
+            self.buffer = np.concatenate((self.buffer, more[:, 0]))
+        out = self.buffer[lo - self.first:hi - self.first]
+        self.buffer, self.first = self.buffer[hi - self.first:], hi
+        return out
+
+
+class Timeline:
+    """One channel over [start, end) at 16 kHz, read in order a block at a time: each sample
+    at its wall-clock place, silence where nothing was recorded, on the 16-bit PCM grid.
+    Where segments overlap, the later one's samples win. Only the segments a block touches
+    are open, each holding at most a block or so of decoded audio."""
+
+    def __init__(self, name, found, start, end):
+        self.name = name
+        self.size = round((end - start) * SAMPLE_RATE)
+        self.position = 0
+        # (window sample that the segment's frame 0 lands on, path, frames)
+        self.pending = sorted((round((s.start - start) * SAMPLE_RATE), s.path, s.samples) for s in found
+                              if s.samples and s.end > start and s.start < end)
+        self.active = []
+
+    def __bool__(self):
+        return bool(self.pending or self.active)
+
+    def read(self, count=BLOCK):
+        count = max(0, min(count, self.size - self.position))
+        out = np.zeros(count, np.float32)
+        lo, hi = self.position, self.position + count
+        while self.pending and self.pending[0][0] < hi:
+            at, path, samples = self.pending.pop(0)
+            if at + samples <= lo:
+                continue
+            try:
+                self.active.append(_Reader(at, path, samples))
+            except (RuntimeError, OSError) as error:
+                log(f"ring: skipped unreadable {path} ({error})")
+        for reader in list(self.active):
+            a, b = max(lo, reader.at), min(hi, reader.at + reader.samples)
+            done = reader.at + reader.samples <= hi
+            try:
+                if b > a:
+                    data = reader.frames(a - reader.at, b - reader.at)
+                    out[a - lo:a - lo + data.size] = data
+            except (RuntimeError, OSError) as error:
+                log(f"ring: stopped reading {reader.path} ({error})")
+                done = True
+            if done:
+                reader.file.close()
+                self.active.remove(reader)
+        self.position = hi
+        return on_pcm16_grid(out)
+
+    def close(self):
+        for reader in self.active:
+            reader.file.close()
+        self.active = []
+
+
+def timelines(root, start, end, names=None):
+    """{channel: Timeline} for each channel (of `names`, if given) with audio in [start, end)."""
+    found = {}
     for channel in channels(root):
         if names and channel.name not in names:
             continue
-        audio = None
-        for segment in segments(channel):
-            if not segment.samples or segment.end <= start or segment.start >= end:
-                continue
-            try:
-                data, _ = sf.read(str(segment.path), dtype="float32", always_2d=True)
-            except (RuntimeError, OSError) as error:
-                log(f"ring: skipped unreadable {segment.path} ({error})")
-                continue
-            data = data[:, 0]
-            at = round((segment.start - start) * SAMPLE_RATE)
-            skip = max(0, -at)
-            at = max(0, at)
-            count = min(data.size - skip, size - at)
-            if count <= 0:
-                continue
-            if audio is None:
-                audio = np.zeros(size, np.float32)
-            audio[at:at + count] = data[skip:skip + count]
-        if audio is not None:
-            out[channel.name] = audio
-    return out
+        timeline = Timeline(channel.name, segments(channel), start, end)
+        if timeline:
+            found[channel.name] = timeline
+    return found
 
 
-def write_wav(path, samples):
+def export_wavs(found, directory):
+    """Write each timeline to `directory/<channel>.wav` (16 kHz mono 16-bit, mode 0600)."""
     import wave
 
-    with wave.open(str(path), "wb") as wav:
-        wav.setnchannels(1)
-        wav.setsampwidth(2)
-        wav.setframerate(SAMPLE_RATE)
-        wav.writeframes(to_pcm16(samples).tobytes())
+    if not directory.exists():
+        directory.mkdir(mode=0o700, parents=True)
+    paths = []
+    for name, timeline in found.items():
+        path = directory / f"{name}.wav"
+        path.touch(mode=0o600)
+        path.chmod(0o600)
+        with wave.open(str(path), "wb") as wav:
+            wav.setnchannels(1)
+            wav.setsampwidth(2)
+            wav.setframerate(SAMPLE_RATE)
+            while timeline.position < timeline.size:
+                wav.writeframes(to_pcm16(timeline.read(2 * BLOCK)).tobytes())
+        timeline.close()
+        paths.append(path)
+    return paths
 
 
 def status(root):
@@ -276,16 +372,20 @@ def status(root):
 
 
 def parse_duration(text):
-    """Seconds in `90m`, `2h`, `45s`, `1h30m` or a bare number of seconds."""
-    match = re.fullmatch(r"(?:(\d+(?:\.\d+)?)h)?(?:(\d+(?:\.\d+)?)m)?(?:(\d+(?:\.\d+)?)s?)?", text.strip())
-    if not text.strip() or not match or not any(match.groups()):
+    """Seconds in `90m`, `2h`, `45s`, `1h30m`, or a bare number of seconds."""
+    text = text.strip()
+    if re.fullmatch(r"\d+(?:\.\d+)?", text):
+        return float(text)
+    match = re.fullmatch(r"(?:(\d+(?:\.\d+)?)h)?(?:(\d+(?:\.\d+)?)m)?(?:(\d+(?:\.\d+)?)s)?", text)
+    if not text or not match or not any(match.groups()):
         raise ValueError(f"not a duration: {text!r} (e.g. 90m, 2h, 1h30m, 45s)")
     hours, minutes, seconds = (float(g or 0) for g in match.groups())
     return hours * 3600 + minutes * 60 + seconds
 
 
 def parse_time(text, now):
-    """`HH:MM[:SS]` today, or yesterday when that is still to come; or ISO-8601, local unless zoned."""
+    """`HH:MM[:SS]` today, or yesterday when that is still to come; or ISO-8601, local unless
+    it carries an offset, which is kept."""
     for form in ("%H:%M", "%H:%M:%S"):
         try:
             clock = datetime.strptime(text, form).time()
@@ -294,10 +394,9 @@ def parse_time(text, now):
         at = datetime.combine(now.date(), clock)
         return at - timedelta(days=1) if at > now else at
     try:
-        at = datetime.fromisoformat(text)
+        return datetime.fromisoformat(text)
     except ValueError:
         raise ValueError(f"not a time: {text!r} (e.g. 08:58, 08:58:30, 2026-12-01T08:58)") from None
-    return at.astimezone().replace(tzinfo=None) if at.tzinfo else at
 
 
 def window(now, since=None, start=None, end=None):
@@ -310,13 +409,13 @@ def window(now, since=None, start=None, end=None):
         raise ValueError("give --since or --from")
     first = parse_time(start, now)
     last = parse_time(end, now) if end else now
-    if last <= first:
+    if last.timestamp() <= first.timestamp():
         raise ValueError(f"the window ends ({last:%Y-%m-%d %H:%M:%S}) before it starts ({first:%Y-%m-%d %H:%M:%S})")
     return first.timestamp(), last.timestamp()
 
 
-def transcribe(audio, start, out, *, home, ear="local", language=None, external_ear=False, cancel_echo=True):
-    """Transcribe extracted channels into `out` as hark would have live; returns the utterances."""
+def transcribe(found, start, out, *, home, ear="local", language=None, external_ear=False, cancel_echo=True):
+    """Stream timelines through hark's models into `out` as a live session would; returns the utterances."""
     import threading
 
     from .cli import SpeakerSlots, _emit
@@ -325,17 +424,14 @@ def transcribe(audio, start, out, *, home, ear="local", language=None, external_
     from .transcript import Sink, Track, flush_tracks, load_models, numbered
 
     order = {"mic": 0, "phone": 1, "system": 2}
-    names = sorted(audio, key=lambda name: (order.get(name, 3), name))
-    size = next(iter(audio.values())).size
-    call = "mic" in audio and "system" in audio
+    names = sorted(found, key=lambda name: (order.get(name, 3), name))
+    size = next(iter(found.values())).size
+    call = "mic" in found and "system" in found
+    aec = None
     if call and cancel_echo:
         from .aec import EchoCanceller
 
-        aec, cleaned = EchoCanceller(system_offset=0, report=log), []
-        for i in range(0, size, SAMPLE_RATE // 2):
-            cleaned.append(aec.feed(audio["mic"][i:i + SAMPLE_RATE // 2], audio["system"][i:i + SAMPLE_RATE // 2]))
-        cleaned.append(aec.feed(final=True))
-        audio = {**audio, "mic": np.concatenate(cleaned)}
+        aec = EchoCanceller(system_offset=0, report=log)
     voices_dir = Path(home) / "voices"
     voices = {path.stem: np.load(path) for path in voices_dir.glob("*.npy")} if voices_dir.is_dir() else {}
     stop = threading.Event()
@@ -369,13 +465,14 @@ def transcribe(audio, start, out, *, home, ear="local", language=None, external_
     if voices:
         from .voice import VoiceMatcher
 
-        matcher = VoiceMatcher(voices, sink, name_tracks={"me": {"mic"}} if call else None)
+        # Never name a system-audio speaker `me`, as live.
+        matcher = VoiceMatcher(voices, sink, name_tracks={"me": {"mic"}} if "system" in found else None)
     deduper = None
     if call:
         from .dedupe import EchoDeduper
 
         deduper = EchoDeduper(report=log)
-    slots = SpeakerSlots() if "system" in audio else None
+    slots = SpeakerSlots() if "system" in found else None
     by_name, failed, said = {track.name: track for track in tracks}, set(), []
 
     def emit(utterances, now, final=False):
@@ -384,25 +481,42 @@ def transcribe(audio, start, out, *, home, ear="local", language=None, external_
             said.append(u)
 
     try:
-        step = SAMPLE_RATE // 2
-        for i in range(0, size, step):
+        position = 0
+        while position < size:
+            block = {name: timeline.read(BLOCK) for name, timeline in found.items()}
+            if aec:
+                block["mic"] = aec.feed(block["mic"], block["system"])
+            position += BLOCK
             for track in tracks:
-                track.feed(audio[track.name][i:i + step])
-            emit(flush_tracks(tracks), start + min(i + step, size) / SAMPLE_RATE)
+                track.feed(block[track.name])
+            emit(flush_tracks(tracks), start + min(position, size) / SAMPLE_RATE)
             if ear == "gradium":
                 for track in tracks:
                     track.check()
         final = []
         for track in tracks:
-            track.feed(np.zeros(0, np.float32), final=True)
+            rest = aec.feed(final=True) if aec and track.name == "mic" else np.zeros(0, np.float32)
+            track.feed(rest, final=True)
             final.extend(flush_tracks([track], force=True))
         emit(sorted(final, key=lambda u: u.wall_span[0]), end, final=True)
     finally:
+        for timeline in found.values():
+            timeline.close()
         if ear == "gradium":
             for track in tracks:
                 track.close()
         sink.close(f"recovered {datetime.now():%H:%M:%S}: {len(said)} utterances")
     return said
+
+
+def _fresh(path):
+    """`path`, or `<stem>_2`, `<stem>_3`… beside it when a transcript is already there."""
+    n = 1
+    candidate = path
+    while candidate.exists() or candidate.with_suffix(".jsonl").exists():
+        n += 1
+        candidate = path.with_name(f"{path.stem}_{n}{path.suffix}")
+    return candidate
 
 
 def main(argv, home):
@@ -419,7 +533,8 @@ def main(argv, home):
     take.add_argument("--from", dest="start", help="HH:MM[:SS] (the last such time) or ISO-8601")
     take.add_argument("--to", dest="end", help="HH:MM[:SS] or ISO-8601 (default: now)")
     take.add_argument("--channels", help="comma-separated, e.g. mic,system (default: every channel with audio)")
-    take.add_argument("-o", "--out", type=Path, help="transcript path (default: ~/.hark/sessions/<start>_recovered.txt)")
+    take.add_argument("-o", "--out", type=Path,
+                      help="transcript path (default: a new ~/.hark/sessions/<start>_recovered.txt)")
     take.add_argument("--ear", choices=["local", "gradium"], help="ASR backend (default: as live)")
     take.add_argument("--lang", default=None)
     take.add_argument("--external-ear", action="store_true", help="final words from the configured external ear")
@@ -446,26 +561,31 @@ def main(argv, home):
         start, end = window(now, args.since, args.start, args.end)
     except ValueError as error:
         ap.error(str(error))
+    names = None
+    if args.channels is not None:
+        names = [name.strip() for name in args.channels.split(",")]
+        known = {channel.name for channel in channels(root)}
+        if not all(names):
+            ap.error("--channels has an empty name")
+        if unknown := [name for name in names if name not in known]:
+            ap.error(f"no channel {', '.join(unknown)} in the ring (it has: {', '.join(sorted(known)) or 'none'})")
     if root.is_dir() and end > now.timestamp() - SEGMENT_SEC:
         request_flush(root)
-    names = {name.strip() for name in args.channels.split(",") if name.strip()} if args.channels else None
-    audio = extract(root, start, end, names)
+    found = timelines(root, start, end, names)
     span = f"{datetime.fromtimestamp(start):%Y-%m-%d %H:%M:%S}–{datetime.fromtimestamp(end):%H:%M:%S}"
-    if not audio:
+    if not found:
         print(f"no audio in the ring for {span}" + (f" on {args.channels}" if names else ""))
         return 1
     if args.export_wav:
-        args.export_wav.mkdir(parents=True, exist_ok=True)
-        for name, samples in audio.items():
-            write_wav(args.export_wav / f"{name}.wav", samples)
-            print(args.export_wav / f"{name}.wav")
+        for path in export_wavs(found, args.export_wav):
+            print(path)
         return 0
     from .cli import _default_ear, _session_path
 
     out = (args.out.with_suffix(".txt").expanduser().resolve() if args.out
-           else _session_path(datetime.fromtimestamp(start), "recovered"))
-    log(f"recovering {', '.join(audio)} {span} → {out}")
-    said = transcribe(audio, start, out, home=home, ear=args.ear or _default_ear(), language=args.lang,
+           else _fresh(_session_path(datetime.fromtimestamp(start), "recovered")))
+    log(f"recovering {', '.join(found)} {span} → {out}")
+    said = transcribe(found, start, out, home=home, ear=args.ear or _default_ear(), language=args.lang,
                       external_ear=args.external_ear, cancel_echo=args.aec)
     print(f"{len(said)} utterances → {out}")
     return 0
