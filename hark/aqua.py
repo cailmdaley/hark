@@ -2,12 +2,11 @@
 
 from datetime import datetime
 from pathlib import Path
-import logging
 import os
 import re
 import time
 
-log = logging.getLogger(__name__).warning
+from .capture import log
 
 MAX_LEASE_SECONDS = 15 * 60
 MAX_LOG_BYTES = 1024 * 1024
@@ -25,8 +24,8 @@ class AquaDictation:
 
     ``read`` takes CoreAudio processes including idle ones and returns their Aqua
     bundle IDs only during an accepted lease. Microphone ownership never activates
-    a lease. Missing/unreadable logs fail open, with one warning: dictation may then
-    reach hark, but a bridge left open cannot permanently silence it.
+    a lease. Missing/unreadable logs fail open, with one warning per outage:
+    dictation may then reach hark, but a bridge left open cannot permanently silence it.
 
     Default info logs end a lease at completion, including finalization time.
     An unmatched lease expires after 15 minutes, measured from its logged start;
@@ -132,6 +131,8 @@ class AquaDictation:
         except OSError as error:
             self._lease = None
             self._warn("unavailable", f"dictation state unavailable ({error}); mic remains unmuted")
+        else:
+            self._warned.discard("unavailable")
         if not aqua:
             self._lease = None
             self._owners.clear()

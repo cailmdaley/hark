@@ -6,6 +6,7 @@ from types import SimpleNamespace
 
 import pytest
 
+from hark import capture
 from hark.aqua import AquaDictation, MAX_LEASE_SECONDS, MAX_LOG_BYTES
 
 NOW = datetime(2026, 11, 5, 23, 20, tzinfo=timezone.utc).timestamp()
@@ -165,6 +166,61 @@ def test_missing_or_unreadable_current_log_fails_open_and_warns_once(log_path, m
     log_path.unlink()
     assert reader.read(processes(), NOW + 3) == ()
     assert len(messages) == 1
+
+
+@pytest.mark.parametrize("failure", ["missing", "unreadable"])
+def test_unavailable_warning_reaches_session_log_and_repeats_after_recovery(
+        log_path, tmp_path, monkeypatch, capsys, failure):
+    session_log = tmp_path / "session.log"
+    reader = AquaDictation(log_path)
+    real_open = Path.open
+    denied = False
+
+    def open_log(path, *args, **kwargs):
+        if path == log_path and denied:
+            raise PermissionError("test access denied")
+        return real_open(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "open", open_log)
+    capture.log_to(session_log)
+    try:
+        if failure == "missing":
+            log_path.unlink()
+        else:
+            denied = True
+        assert reader.read(processes(), NOW) == ()
+        assert reader.read(processes(), NOW + 1) == ()
+        assert session_log.read_text().count("dictation state unavailable") == 1
+
+        denied = False
+        log_path.write_text(record("start_accepted", at=NOW + 2))
+        assert reader.read(processes(), NOW + 3) == ACTIVE
+
+        if failure == "missing":
+            log_path.unlink()
+        else:
+            denied = True
+        assert reader.read(processes(), NOW + 4) == ()
+        assert reader.read(processes(), NOW + 5) == ()
+    finally:
+        capture.log_to(None)
+
+    messages = session_log.read_text().splitlines()
+    assert len(messages) == 2
+    assert all("pause: Aqua dictation state unavailable" in m and "mic remains unmuted" in m
+               for m in messages)
+    assert capsys.readouterr().err.count("pause: Aqua dictation state unavailable") == 2
+
+
+def test_expired_warning_reaches_session_log(log_path, tmp_path):
+    log_path.write_text(record("start_accepted", at=NOW - MAX_LEASE_SECONDS))
+    session_log = tmp_path / "session.log"
+    capture.log_to(session_log)
+    try:
+        assert AquaDictation(log_path).read(processes(), NOW) == ()
+    finally:
+        capture.log_to(None)
+    assert "pause: Aqua dictation lease exceeded its 15-minute limit" in session_log.read_text()
 
 
 def test_missing_log_at_startup_is_open_but_follows_a_later_created_file(log_path, monkeypatch):
