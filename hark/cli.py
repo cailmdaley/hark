@@ -432,9 +432,14 @@ def main(argv=None):
     deferred_jumps = {}
 
     def feed_sources(final=False):
+        """Feed what each source holds; True while a source has more than one drain's worth.
+
+        The loop sleeps otherwise, so a live source trickling a few samples at a time
+        is fed in 50 ms batches rather than spun on.
+        """
         import numpy as np
 
-        drained, errors = {}, []
+        drained, errors, backlog = {}, [], False
         for src, track in started_tracks:
             if deferred_jumps.get(src):
                 track.t0 += timedelta(seconds=deferred_jumps.pop(src))
@@ -444,6 +449,7 @@ def main(argv=None):
             anchor = src.anchor
             try:
                 samples = src.drain(limit=float("inf") if final else SAMPLE_RATE // 2)
+                backlog = backlog or samples.size >= SAMPLE_RATE // 2
             except Exception as error:
                 errors.append(error)
             if ring:
@@ -471,7 +477,6 @@ def main(argv=None):
                     errors.append(error)
                     samples = np.zeros_like(samples)  # A broken mute gate must not expose speech.
             drained[src.name] = samples
-        busy = any(samples.size for samples in drained.values())
         if aec:
             try:
                 drained["mic"] = aec.feed(drained.get("mic", ()), drained.get("system", ()), final=final)
@@ -494,7 +499,7 @@ def main(argv=None):
                 errors.append(error)
         if errors:
             raise errors[0]
-        return busy
+        return backlog
 
     def ready_utterances(utterances, final=False):
         return deduper.feed(utterances, time.time(), final=final) if deduper else utterances

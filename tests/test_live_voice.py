@@ -60,6 +60,23 @@ def test_idle_runs_no_models_and_retains_only_preroll_and_rolling_voice_audio():
     assert t.processed == pytest.approx(3599.7)
 
 
+def test_room_tone_in_fine_slices_runs_no_models_and_speech_still_opens_the_gate():
+    # felt/debug/listen-burns-most-of-a-core-while-idle: sources hand over a few
+    # samples at a time, and a single loud sample judged as a frame held the
+    # gate open on room tone, running both models on most of a core.
+    t = track()
+    rng = np.random.default_rng(0)
+    room = rng.normal(0, .002, 60 * SAMPLE_RATE).astype(np.float32)
+    cuts = np.cumsum(rng.integers(1, 200, size=room.size // 50))
+    for piece in np.split(room, cuts[cuts < room.size]):
+        t.feed(piece)
+    assert not t.session.calls
+    assert t.processed == pytest.approx(60 - .3, abs=.1)
+    for piece in np.split(pcm(.2, .02), 40):
+        t.feed(piece)
+    assert sum(n for n, _ in t.session.calls) >= int(.4 * SAMPLE_RATE)
+
+
 def test_resume_retains_session_and_maps_both_token_edges_to_mic_clock():
     t = track()
     t.feed(pcm(10))

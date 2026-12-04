@@ -259,6 +259,7 @@ class VoiceTrack(Track):
             self.audio = AudioBuffer(seconds=self.max_len + 15)
             self.flush = self._flush_voice
         self._held = np.zeros(0, np.float32)
+        self._rest = np.zeros(0, np.float32)  # the gate's partial frame, not yet judged
         self._tail_left = 0
         self._sent = 0
         self._clock = deque([(0, 0)])  # model sample index -> skipped mic samples
@@ -415,7 +416,7 @@ class VoiceTrack(Track):
     @property
     def processed(self):
         if self.gate and not self._tail_left:
-            return (self.audio_samples - self._held.size) / SAMPLE_RATE
+            return (self.audio_samples - self._held.size - self._rest.size) / SAMPLE_RATE
         return self._mic_time(super().processed)
 
     def _submit(self, samples, start, final=False):
@@ -444,6 +445,12 @@ class VoiceTrack(Track):
         if not self.gate:
             self._submit(samples, start, final=final)
             return
+        # Loudness is judged on whole 100 ms frames however finely the source
+        # slices its audio: one loud sample is not a loud frame.
+        samples = np.concatenate((self._rest, samples))
+        start -= self._rest.size
+        whole = samples.size if final else samples.size - samples.size % self.frame
+        samples, self._rest = samples[:whole], samples[whole:]
         for i in range(0, samples.size, self.frame):
             chunk = samples[i:i + self.frame]
             at = start + i
