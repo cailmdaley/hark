@@ -175,18 +175,21 @@ def test_linux_file_cli_and_enrollment_use_portable_audio_without_mlx(tmp_path, 
 def test_default_ear_follows_importability_and_explicit_choice_is_lazy(monkeypatch):
     original = builtins.__import__
     def unavailable(name, *args, **kwargs):
-        if name.startswith("mlx"):
-            raise ImportError("MLX unavailable")
+        if name.startswith("mlx") or name == "sherpa_onnx":
+            raise ImportError(f"{name} unavailable")
         return original(name, *args, **kwargs)
     monkeypatch.setattr(builtins, "__import__", unavailable)
     assert cli._default_ear() == "gradium"
     monkeypatch.setattr(builtins, "__import__", lambda name, *a, **kw: object() if name == "mlx.core" else original(name, *a, **kw))
+    assert cli._default_ear() == "local"
+    monkeypatch.setattr(builtins, "__import__", lambda name, *a, **kw: object() if name == "sherpa_onnx" else unavailable(name, *a, **kw))
     assert cli._default_ear() == "local"
 
 
 @pytest.mark.parametrize("arguments", [[], ["--call"], ["--ear", "local", "--call"]])
 def test_linux_device_modes_fail_fast(arguments, monkeypatch):
     monkeypatch.setattr(cli.sys, "platform", "linux")
+    monkeypatch.setattr(cli, "_pulse_available", lambda: False)
     monkeypatch.setattr(cli, "MicSource", lambda *a: pytest.fail("device opened"))
     monkeypatch.setattr(cli, "SystemSource", lambda *a: pytest.fail("device opened"))
     with pytest.raises(SystemExit) as error:
@@ -216,7 +219,7 @@ def test_unavailable_explicit_local_fails_before_lifecycle(tmp_path, monkeypatch
     with pytest.raises(SystemExit) as error:
         cli.main(["--ear", "local", "--phone"])
     assert error.value.code == 2
-    assert "MLX on Apple Silicon; use --ear gradium" in capsys.readouterr().err
+    assert "MLX on Apple Silicon" in capsys.readouterr().err
     assert not (tmp_path / "meeting.json").exists()
 
 

@@ -19,9 +19,14 @@ DIAR_MODEL = "mlx-community/Nemotron-3-Diarization"
 
 
 def load_models(diar_preset="low"):
-    import mlx.core as mx
-    from mlx_audio.stt import load as load_asr
-    from mlx_audio.vad import load as load_diarization
+    try:
+        import mlx.core as mx
+        from mlx_audio.stt import load as load_asr
+        from mlx_audio.vad import load as load_diarization
+    except (ImportError, OSError):
+        from .onnx_asr import load_onnx_models
+
+        return load_onnx_models()
 
     mx.set_cache_limit(512 * 1024**2)
     diar = load_diarization(DIAR_MODEL, strict=True)
@@ -76,7 +81,7 @@ class Track:
                  mask=None, stop=None):
         self.name = name
         self.stop = stop  # once set, all-zero padding is skipped so shutdown never waits on silence
-        if mask:
+        if mask and diar is not None:
             from .session import GatedSession
 
             self.session = GatedSession(asr, diar, language=language, policy=mask)

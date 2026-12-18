@@ -60,14 +60,26 @@ def load_refiner(language=None):
     The module exports create(language=None), returning a callable that accepts
     mono float32 16 kHz PCM and returns finished text. Private credentials and
     service protocols belong to that module, not this repository.
+
+    When no operator module is configured and sherpa-onnx is available (Linux
+    local voice), falls back to the local Parakeet TDT ONNX refiner.
     """
-    path = Path(os.environ.get("HARK_VOICE_EAR", "~/.hark/voice_ear.py")).expanduser()
+    configured = os.environ.get("HARK_VOICE_EAR")
+    path = Path(configured or "~/.hark/voice_ear.py").expanduser()
+    if configured is not None or path.is_file():
+        try:
+            spec = importlib.util.spec_from_file_location("hark_external_voice_ear", path)
+            module = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(module)
+            return RestingEar(module.create(language=language))
+        except Exception:
+            raise RuntimeError("voice ear unavailable; check HARK_VOICE_EAR or ~/.hark/voice_ear.py") from None
     try:
-        spec = importlib.util.spec_from_file_location("hark_external_voice_ear", path)
-        module = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(module)
-        return RestingEar(module.create(language=language))
-    except Exception:
+        import sherpa_onnx  # noqa: F401
+        from .onnx_asr import load_local_refiner
+
+        return RestingEar(load_local_refiner(language=language))
+    except ImportError:
         raise RuntimeError("voice ear unavailable; check HARK_VOICE_EAR or ~/.hark/voice_ear.py") from None
 
 

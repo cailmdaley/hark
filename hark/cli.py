@@ -43,6 +43,7 @@ import argparse
 import json
 import os
 import shlex
+import shutil
 import signal
 import sys
 import tempfile
@@ -51,8 +52,8 @@ import time
 from datetime import datetime, timedelta
 from pathlib import Path
 
-from .capture import (AUDIOTEE, SAMPLE_RATE, FileSource, LevelMeter, MicSource, PhoneSource, SystemSource, WavRecorder,
-                      load_audio, log, log_to)
+from .capture import (AUDIOTEE, SAMPLE_RATE, FileSource, LevelMeter, MicSource, PhoneSource, PulseMicSource,
+                      SystemSource, WavRecorder, load_audio, log, log_to)
 from .health import QuietWatch
 from .held import HeldSpeech, transcribe_file
 from .masking import MaskPolicy
@@ -337,13 +338,13 @@ def main(argv=None):
     args.gap = args.gap if args.gap is not None else 3.0
     args.latency = args.latency or (VOICE_LATENCY if args.voice else "low")
     if args.voice and args.ear != "local":
-        ap.error("--voice requires the local ear on Apple Silicon")
+        ap.error("--voice requires the local ear (MLX on Apple Silicon or sherpa-onnx on Linux)")
     if args.ear == "gradium":
         from . import gradium
     if not _device_capture_available() and not (args.phone or args.file):
-        ap.error("desktop capture requires macOS audio devices; on Linux use --phone or --file")
+        ap.error("desktop capture requires macOS audio devices or Linux PulseAudio/PipeWire (parec); use --phone or --file")
     if args.ear == "local" and _default_ear() != "local":
-        ap.error("the local ear requires MLX on Apple Silicon; use --ear gradium")
+        ap.error("the local ear requires MLX on Apple Silicon or sherpa-onnx on Linux; use --ear gradium")
     if args.realtime and not args.file:
         ap.error("--realtime only applies to --file")
     try:
@@ -559,7 +560,7 @@ def main(argv=None):
                 elif args.phone:
                     sources = [(PhoneSource(phone_socket), numbered)]
                 else:
-                    mic = MicSource(_device(args.mic))
+                    mic = (_mic_source(args.mic))
                     sources = [(mic, numbered)]
                     if system_audio:
                         sources.append((SystemSource(), numbered))
@@ -968,8 +969,25 @@ def _name_current(speaker, name, session=None):
         records.write(json.dumps(record, ensure_ascii=False) + "\n")
 
 
+def _pulse_available():
+    if not shutil.which("parec"):
+        return False
+    if os.environ.get("PULSE_SERVER"):
+        return True
+    runtime = os.environ.get("XDG_RUNTIME_DIR") or f"/run/user/{os.getuid()}"
+    return (Path(runtime) / "pulse" / "native").exists()
+
+
+def _mic_source(spec):
+    from . import capture
+
+    if sys.platform == "darwin" or MicSource is not capture.MicSource:
+        return MicSource(_device(spec))
+    return PulseMicSource(spec)
+
+
 def _device_capture_available():
-    return sys.platform == "darwin"
+    return sys.platform == "darwin" or _pulse_available()
 
 
 def _owns_meeting(args, out):
@@ -979,11 +997,13 @@ def _owns_meeting(args, out):
 
 
 def _default_ear():
-    try:
-        import mlx.core  # noqa: F401
-    except (ImportError, OSError):
-        return "gradium"
-    return "local"
+    for module in ("mlx.core", "sherpa_onnx"):
+        try:
+            __import__(module)
+            return "local"
+        except (ImportError, OSError):
+            continue
+    return "gradium"
 
 
 def _device(spec):

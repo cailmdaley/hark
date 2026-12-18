@@ -309,6 +309,8 @@ class MicSource(Source):
 class PCMProcessSource(Source):
     """Supervise a helper emitting mono 16 kHz s16le PCM."""
 
+    stall_sec = STALL_SEC
+
     def __init__(self, name, command):
         super().__init__(name)
         self.command = command
@@ -383,8 +385,8 @@ class PCMProcessSource(Source):
         while not self.stopping.is_set():
             ready, _, _ = select.select([fd], [], [], 0.5)
             if not ready:
-                if time.monotonic() - last > STALL_SEC:
-                    return got, f"stalled ({STALL_SEC:.0f} s without data)"
+                if self.stall_sec is not None and time.monotonic() - last > self.stall_sec:
+                    return got, f"stalled ({self.stall_sec:.0f} s without data)"
                 continue
             chunk = os.read(fd, 2 * BLOCK)
             if not chunk:
@@ -412,6 +414,26 @@ class PCMProcessSource(Source):
             if text:
                 log(f"{self.name}: {text}")
         proc.stderr.close()
+
+
+class PulseMicSource(PCMProcessSource):
+    """Linux microphone capture via PulseAudio/PipeWire `parec` (including Rex Microphone).
+
+    Records the default source unless `device` is named, so PipeWire/WirePlumber
+    hot-switches cleanly onto `rex_microphone` when a remote Rex client streams
+    and returns to idle silence when it stops.
+    """
+
+    stall_sec = None
+
+    def __init__(self, device=None):
+        command = [
+            "parec", "--raw", "--format=s16le", f"--rate={SAMPLE_RATE}",
+            "--channels=1", "--latency-msec=100",
+        ]
+        if device is not None:
+            command.append(f"--device={device}")
+        super().__init__("mic", command)
 
 
 class SystemSource(PCMProcessSource):

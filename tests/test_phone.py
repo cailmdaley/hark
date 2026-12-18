@@ -70,7 +70,7 @@ def test_pause_mutes_a_phone_before_any_recognizer(tmp_path, monkeypatch):
 
     real_gate = cli.MicGate
     monkeypatch.setattr(cli, "PhoneSource", Phone)
-    monkeypatch.setattr(cli, "MicGate", lambda src: gates.append(src.name) or real_gate(src))
+    monkeypatch.setattr(cli, "MicGate", lambda src, **kw: gates.append(src.name) or real_gate(src, **kw))
     stops = []
 
     def flush(tracks, force=False):
