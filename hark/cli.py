@@ -592,6 +592,8 @@ def main(argv=None):
                         log(f"{error}; keeping local words")
 
                 def local_track(src, label):
+                    if args.voice and diar is None and src.name in OWN_TRACKS:
+                        label = lambda _speaker: "me"
                     shared = dict(speaker_label=label, language=args.lang, mask=mask, stop=stop)
                     if args.voice or refiner:
                         src.pad_before_jump = True
