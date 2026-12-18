@@ -337,9 +337,13 @@ class VoiceTrack(Track):
         ends = [t.end for p in self.pending.values() for t in p.tokens]
         word_count = sum(len("".join(t.text for t in p.tokens).split()) for p in self.pending.values())
         # A run without words may be waiting on delayed ones, which the tail drains.
-        # A short run waits longer, so the ear hears enough context to be accurate.
-        last, wait = ((max(ends), self.gap if word_count >= VOICE_MIN_WORDS else 2 * self.gap) if ends
-                      else (start, max(self.gap, self.tail / SAMPLE_RATE)))
+        # Cap the run-close wait at VOICE_GAP (and short-run wait at 2*VOICE_GAP,
+        # never exceeding a larger launcher quiet_seconds) so long delivery pauses
+        # never turn into 30 s transcription stalls while Shuttle buffers turns.
+        base_wait = min(self.gap, VOICE_GAP)
+        short_wait = min(2 * base_wait, max(self.gap, 4.0))
+        last, wait = ((max(ends), base_wait if word_count >= VOICE_MIN_WORDS else short_wait) if ends
+                      else (start, max(base_wait, self.tail / SAMPLE_RATE)))
         quiet = clock - last >= wait and self.processed >= last + .5
         preview = self.partial
         ended = VOICE_END.search(preview) and clock - last >= VOICE_END_HOLD
@@ -363,7 +367,8 @@ class VoiceTrack(Track):
         chosen = {speaker: _Pending([t for t in part.tokens if complete or t.start < end])
                   for speaker, part in self.pending.items()}
         anchors = _word_anchors(chosen)
-        samples = self.audio.slice(start, end)
+        audio_end = min(end, max(last, self._last_loud) + 0.5) if complete and ends else end
+        samples = self.audio.slice(start, audio_end)
         # Preroll can straddle a sleep boundary; an empty prefix must still advance.
         speech = anchors and samples.size and float(np.max(samples * samples)) >= self.threshold ** 2
         try:

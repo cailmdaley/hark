@@ -142,3 +142,18 @@ def test_device_capture_available_uses_pulse_on_linux(monkeypatch):
     assert cli._device_capture_available() is True
     monkeypatch.setattr(cli, "_pulse_available", lambda: False)
     assert cli._device_capture_available() is False
+
+
+def test_long_delivery_quiet_caps_run_wait_and_trims_trailing_silence():
+    rec = FakeOnlineRecognizer([([" hel", "lo"], [0.3, 0.4])])
+    asr = OnnxAsr(rec)
+    seen = []
+    track = VoiceTrack("mic", asr, None, speaker_label=lambda _: "me", gap=15.0,
+                       refiner=lambda samples: seen.append(len(samples)) or "Hello.")
+    rec.ready = 1
+    track.feed(np.full(int(0.5 * SAMPLE_RATE), 0.02, dtype=np.float32))
+    track.feed(np.zeros(int(10.5 * SAMPLE_RATE), dtype=np.float32))
+    out = track.flush()
+    assert len(out) == 1 and out[0].text == "Hello."
+    # Trailing silence is trimmed rather than passing 10+ s of silence to the refiner.
+    assert seen and seen[0] < int(2.0 * SAMPLE_RATE)
