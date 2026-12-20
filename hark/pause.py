@@ -347,6 +347,11 @@ class PauseMonitor:
             except Exception as error:  # noqa: BLE001 — the watcher must outlive any one poll
                 self._warn("poll failed", error)
 
+    @property
+    def mic_paused(self):
+        with self.lock:
+            return bool(self.state.active)
+
     def take_events(self):
         with self.lock:
             events, self.events = self.events, []

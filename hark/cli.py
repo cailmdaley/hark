@@ -641,6 +641,8 @@ def main(argv=None):
             for src, track in tracks:
                 if stop.is_set():
                     break
+                if pause_monitor and src.name == "mic" and hasattr(src, "set_paused"):
+                    src.set_paused(pause_monitor.mic_paused)
                 src.start()
                 started_sources.append(src)
                 log(f"{src.name}: source started")
@@ -685,6 +687,10 @@ def main(argv=None):
                         ear_beat = time.monotonic() + 1
                 if pause_monitor:
                     _pause_events(pause_monitor, sink)
+                    paused = pause_monitor.mic_paused
+                    for src in started_sources:
+                        if src.name == "mic" and hasattr(src, "set_paused"):
+                            src.set_paused(paused)
                 if held:
                     held.poll(sink)
                 if ring:
@@ -710,8 +716,15 @@ def main(argv=None):
                     for track in all_tracks:
                         track.check()
                 if watch:
-                    for event in watch.check(time.time(), {src.name: src.last_audio
-                                                           for src in started_sources}):
+                    watch_sources = {}
+                    for src in started_sources:
+                        if getattr(src, "suspended", False):
+                            continue
+                        audio = src.last_audio
+                        if src.name not in watch.open:
+                            audio = max(audio, getattr(src, "resumed_at", 0.0))
+                        watch_sources[src.name] = audio
+                    for event in watch.check(time.time(), watch_sources):
                         sink.source(event)
                     if time.monotonic() >= beat:
                         beat += 60

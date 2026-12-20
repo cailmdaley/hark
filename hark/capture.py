@@ -376,13 +376,14 @@ class PCMProcessSource(Source):
                 + f", restarting in {delay:.0f} s")
             self.stopping.wait(delay)
 
-    def _pump(self, proc):
+    def _pump(self, proc, stop_when=None):
         """Forward PCM until the helper exits or stalls, returning whether audio arrived and why."""
+        halted = self.stopping.is_set if stop_when is None else stop_when
         fd = proc.stdout.fileno()
         pending = b""
         last = time.monotonic()
         got = False
-        while not self.stopping.is_set():
+        while not halted():
             ready, _, _ = select.select([fd], [], [], 0.5)
             if not ready:
                 if self.stall_sec is not None and time.monotonic() - last > self.stall_sec:
@@ -399,7 +400,7 @@ class PCMProcessSource(Source):
             pending = pending[n:]
             if n:
                 with self.delivery_lock:
-                    if self.stopping.is_set():
+                    if halted():
                         return got, "stopped"
                     self._deliver(samples)
                     self._check_silence()
@@ -422,6 +423,10 @@ class PulseMicSource(PCMProcessSource):
     Records the default source unless `device` is named, so PipeWire/WirePlumber
     hot-switches cleanly onto `rex_microphone` when a remote Rex client streams
     and returns to idle silence when it stops.
+
+    Suspends capture while muted (`set_paused(True)`) by terminating `parec` so
+    remote PipeWire sources release the microphone, and respawns `parec`
+    immediately on resume (`set_paused(False)`).
     """
 
     stall_sec = None
@@ -434,6 +439,119 @@ class PulseMicSource(PCMProcessSource):
         if device is not None:
             command.append(f"--device={device}")
         super().__init__("mic", command)
+        self._state_cond = threading.Condition()
+        self._paused = False
+        self._pause_gen = 0
+        self.resumed_at = 0.0
+
+    @property
+    def suspended(self):
+        return self._paused
+
+    def set_paused(self, paused: bool):
+        """Suspend `parec` while muted, or respawn it when unmuted."""
+        paused = bool(paused)
+        proc = None
+        with self._state_cond:
+            if paused == self._paused:
+                return
+            self._paused = paused
+            if paused:
+                self._pause_gen += 1
+                proc = self.proc
+            else:
+                self.resumed_at = time.time()
+            self._state_cond.notify_all()
+        if proc is not None:
+            try:
+                if proc.poll() is None:
+                    proc.terminate()
+            except ProcessLookupError:
+                pass
+
+    def stop(self):
+        with self.delivery_lock:
+            self.stopping.set()
+        with self._state_cond:
+            self._state_cond.notify_all()
+        super().stop()
+
+    def _supervise(self):
+        failures = 0
+        while not self.stopping.is_set():
+            with self._state_cond:
+                while self._paused and not self.stopping.is_set():
+                    self._state_cond.wait()
+                if self.stopping.is_set():
+                    break
+                gen = self._pause_gen
+
+            got_audio, code = False, None
+            proc = None
+            stderr_started = False
+            try:
+                proc = subprocess.Popen(
+                    self.command, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                    start_new_session=True,  # Ctrl-C reaches hark, not the helper
+                )
+                with self._state_cond:
+                    self.proc = proc
+                    aborted = self.stopping.is_set() or self._pause_gen != gen
+                if not aborted:
+                    threading.Thread(target=self._stderr, args=(proc, gen), daemon=True).start()
+                    stderr_started = True
+                    got_audio, why = self._pump(
+                        proc, stop_when=lambda: self.stopping.is_set() or self._pause_gen != gen,
+                    )
+                else:
+                    why = "paused" if self._pause_gen != gen else "stopped"
+            except Exception as error:  # noqa: BLE001 — retry while drain pads the gap
+                why = f"failed ({error}); capture unavailable"
+            finally:
+                if proc is not None:
+                    code = self._reap(proc)
+                    if proc.stdout is not None:
+                        proc.stdout.close()
+                    if not stderr_started and proc.stderr is not None:
+                        proc.stderr.close()
+                    with self._state_cond:
+                        if self.proc is proc and not self.stopping.is_set():
+                            self.proc = None
+
+            if self.stopping.is_set():
+                break
+            if self._pause_gen != gen:
+                failures = 0
+                continue
+            failures = 0 if got_audio else failures + 1
+            delay = min(30.0, 2.0 ** min(failures, 5))
+            log(f"{self.name}: helper {why} (exit code {code}); capture unavailable until recovery"
+                + (f", keeps failing ({failures}× without audio)" if failures >= 3 else "")
+                + f", restarting in {delay:.0f} s")
+            with self._state_cond:
+                if not self.stopping.is_set() and not self._paused:
+                    self._state_cond.wait(timeout=delay)
+
+    def _reap(self, proc):
+        try:
+            if proc.poll() is None:
+                proc.terminate()
+                try:
+                    return proc.wait(timeout=0.5)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+            return proc.wait()
+        except ProcessLookupError:
+            return proc.poll()
+
+    def _stderr(self, proc, gen=None):
+        for line in proc.stderr:
+            if gen is not None and (self.stopping.is_set() or self._pause_gen != gen):
+                continue
+            text = line.decode("utf-8", errors="replace").strip()
+            if text:
+                log(f"{self.name}: {text}")
+        proc.stderr.close()
 
 
 class SystemSource(PCMProcessSource):
