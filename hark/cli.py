@@ -406,6 +406,7 @@ def main(argv=None):
     started_sources = []
     started_tracks = []
     sink = matcher = mirror = watch = level = None
+    diar = None
     recorders = {}
     mic_gates = {}
     system_gates = {}
@@ -524,6 +525,14 @@ def main(argv=None):
         return {"name": args.ear, "seconds": round(sum(t.sent_seconds for t in all_tracks), 2),
                 "credits_left": credits}
 
+    def make_matcher():
+        from .voice import VoiceMatcher
+
+        kwargs = {"name_tracks": name_tracks}
+        if (embedder := getattr(diar, "embedder", None)) is not None:
+            kwargs["embedder"] = embedder
+        return VoiceMatcher(voices, sink, **kwargs)
+
     def open_sink():
         nonlocal sink, matcher, mirror, partial
         out.parent.mkdir(parents=True, exist_ok=True)
@@ -534,9 +543,7 @@ def main(argv=None):
         if args.voice or args.external_ear:
             partial = Partial(out)
         if voices:
-            from .voice import VoiceMatcher
-
-            matcher = VoiceMatcher(voices, sink, name_tracks=name_tracks)
+            matcher = make_matcher()
         log(f"transcript → {out}")
         if not (args.room or args.phone or args.file) and not system_audio:
             log("system audio unavailable; using mic only (build audiotee with scripts/build-audiotee.sh)")
@@ -581,6 +588,8 @@ def main(argv=None):
 
                 voices = ({path.stem: np.load(path) for path in (HOME / "voices").glob("*.npy")}
                           if (HOME / "voices").exists() else {})
+                if diar is not None and hasattr(diar, "voices"):
+                    diar.voices = voices
                 mask = MaskPolicy.parse(args.speaker_mask) if args.speaker_mask != "shared" else None
                 refiner = None
                 if args.voice:
@@ -614,9 +623,7 @@ def main(argv=None):
             if sink is None:
                 open_sink()
             elif voices:
-                from .voice import VoiceMatcher
-
-                matcher = VoiceMatcher(voices, sink, name_tracks=name_tracks)
+                matcher = make_matcher()
             if args.ear == "gradium":
                 for track in all_tracks:
                     track.start(stop=stop)

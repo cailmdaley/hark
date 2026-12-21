@@ -81,7 +81,7 @@ class Track:
                  mask=None, stop=None):
         self.name = name
         self.stop = stop  # once set, all-zero padding is skipped so shutdown never waits on silence
-        if mask and diar is not None:
+        if mask and diar is not None and not getattr(diar, "onnx", False):
             from .session import GatedSession
 
             self.session = GatedSession(asr, diar, language=language, policy=mask)

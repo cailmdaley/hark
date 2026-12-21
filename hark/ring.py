@@ -435,6 +435,7 @@ def transcribe(found, start, out, *, home, ear="local", language=None, external_
     voices_dir = Path(home) / "voices"
     voices = {path.stem: np.load(path) for path in voices_dir.glob("*.npy")} if voices_dir.is_dir() else {}
     stop = threading.Event()
+    diar = None
     if ear == "gradium":
         from . import gradium
 
@@ -445,6 +446,8 @@ def transcribe(found, start, out, *, home, ear="local", language=None, external_
             track.start(stop=stop)
     else:
         asr, diar = load_models("low")
+        if diar is not None and hasattr(diar, "voices"):
+            diar.voices = voices
         refiner = load_refiner(language=language) if external_ear else None
         mask = MaskPolicy.parse("exclusive")
         shared = dict(speaker_label=numbered, language=language, mask=mask)
@@ -466,7 +469,10 @@ def transcribe(found, start, out, *, home, ear="local", language=None, external_
         from .voice import VoiceMatcher
 
         # Never name a system-audio speaker `me`, as live.
-        matcher = VoiceMatcher(voices, sink, name_tracks={"me": {"mic"}} if "system" in found else None)
+        matcher_kwargs = {"name_tracks": {"me": {"mic"}} if "system" in found else None}
+        if (embedder := getattr(diar, "embedder", None)) is not None:
+            matcher_kwargs["embedder"] = embedder
+        matcher = VoiceMatcher(voices, sink, **matcher_kwargs)
     deduper = None
     if call:
         from .dedupe import EchoDeduper

@@ -1,10 +1,11 @@
-"""Local CPU streaming ASR and batch refiner via sherpa-onnx (Linux/non-MLX).
+"""Local CPU streaming ASR, speaker diarization, and batch refiner via sherpa-onnx.
 
-Streaming uses Nemotron 3.5 ASR Streaming 0.6B int8 (560 ms chunks), matching the
-MLX Nemotron session contract `VoiceTrack` expects (`preprocessor_config.hop_length`,
-`create_speaker_streaming_session`, `_mel_offset`, `feed`). Final utterance
-refinement uses Parakeet TDT 0.6B v3 int8 when no operator `~/.hark/voice_ear.py`
-is configured.
+Streaming ASR uses Nemotron 3.5 ASR Streaming 0.6B int8 (560 ms chunks), matching
+the MLX Nemotron session contract `VoiceTrack` expects (`preprocessor_config.hop_length`,
+`create_speaker_streaming_session`, `_mel_offset`, `feed`). Speaker diarization
+groups speech bursts via WeSpeaker ResNet34-LM ONNX embeddings (`hark.voice.OnlineCluster`).
+Final utterance refinement uses Parakeet TDT 0.6B v3 int8 when no operator
+`~/.hark/voice_ear.py` is configured.
 """
 
 from __future__ import annotations
@@ -76,10 +77,39 @@ def ensure_model(name: str, root: Path | None = None) -> Path:
     return target
 
 
+class OnnxDiarizer:
+    """CPU speaker diarizer backed by WeSpeaker ResNet34-LM ONNX embeddings."""
+
+    onnx = True
+
+    def __init__(
+        self,
+        embedder=None,
+        *,
+        threshold: float = 0.55,
+        minimum_duration: float = 0.8,
+        burst_target: float = 1.5,
+        gap_split: float = 0.4,
+        recheck_interval: float = 2.0,
+        voices: dict | None = None,
+    ):
+        if embedder is None:
+            from .voice import Embedder
+
+            embedder = Embedder()
+        self.embedder = embedder
+        self.threshold = threshold
+        self.minimum_duration = minimum_duration
+        self.burst_target = burst_target
+        self.gap_split = gap_split
+        self.recheck_interval = recheck_interval
+        self.voices = dict(voices) if voices else {}
+
+
 class OnnxStreamingSession:
     """Adapter presenting sherpa-onnx OnlineRecognizer as a hark streaming session."""
 
-    def __init__(self, recognizer, *, language: str | None = None):
+    def __init__(self, recognizer, *, diar: OnnxDiarizer | None = None, language: str | None = None):
         self.recognizer = recognizer
         self.stream = recognizer.create_stream()
         lang = _normalize_language(language)
@@ -88,10 +118,57 @@ class OnnxStreamingSession:
         self._mel_offset = 0
         self._sample_rem = 0
         self._emitted = 0
+        self._diar = diar
+        self._audio = None
+        if diar is not None:
+            from .voice import AudioBuffer, OnlineCluster
+
+            self._audio = AudioBuffer(seconds=30)
+            self._stream_samples = 0
+            self._cluster = OnlineCluster(
+                embedder=diar.embedder,
+                threshold=diar.threshold,
+                minimum_duration=diar.minimum_duration,
+                voices=diar.voices,
+            )
+            self._speaker = "speaker_0"
+            self._burst: list = []
+            self._burst_classified = False
+            self._last_token_end: float | None = None
+            self._last_classify_end = 0.0
+
+    @staticmethod
+    def _append_delta(deltas: list, speaker: str, tokens: list):
+        if not tokens:
+            return
+        if deltas and deltas[-1].speaker == speaker:
+            deltas[-1].tokens.extend(tokens)
+        else:
+            deltas.append(SimpleNamespace(speaker=speaker, tokens=list(tokens)))
+
+    def _classify(self, start: float, end: float) -> str:
+        clip = self._audio.slice(start, end)
+        slot = self._cluster.assign(clip)
+        return f"speaker_{int(slot[1:]) - 1}"
+
+    def _flush_burst(self, deltas: list, *, ongoing: bool):
+        if not self._burst:
+            return
+        start = self._burst[0].start
+        end = self._burst[-1].end
+        self._speaker = self._classify(start, min(end, start + 3.0))
+        self._append_delta(deltas, self._speaker, self._burst)
+        self._burst = []
+        self._burst_classified = ongoing
+        if ongoing:
+            self._last_classify_end = end
 
     def feed(self, samples, final: bool = False):
         array = np.asarray(samples, dtype=np.float32).reshape(-1)
         if array.size:
+            if self._audio is not None:
+                self._audio.append(self._stream_samples / SAMPLE_RATE, array)
+                self._stream_samples += int(array.size)
             self.stream.accept_waveform(SAMPLE_RATE, array)
             total = self._sample_rem + int(array.size)
             self._mel_offset += total // HOP_LENGTH
@@ -100,23 +177,58 @@ class OnnxStreamingSession:
             # Flush the streaming encoder's right-context lookahead before EOF.
             self.stream.accept_waveform(SAMPLE_RATE, np.zeros(SAMPLE_RATE, dtype=np.float32))
             self.stream.input_finished()
+        decoded = False
         while self.recognizer.is_ready(self.stream):
             self.recognizer.decode_stream(self.stream)
+            decoded = True
         result = self.recognizer.get_result_all(self.stream)
         tokens = result.tokens[self._emitted:]
         times = result.timestamps[self._emitted:]
-        if not tokens:
-            return []
-        self._emitted = len(result.tokens)
-        base = float(getattr(result, "start_time", 0.0) or 0.0)
         emitted = []
-        for idx, text in enumerate(tokens):
-            start = base + float(times[idx]) if idx < len(times) else self._mel_offset * HOP_LENGTH / SAMPLE_RATE
-            end = (base + float(times[idx + 1])) if idx + 1 < len(times) else start + TOKEN_DURATION
-            if end <= start:
-                end = start + TOKEN_DURATION
-            emitted.append(SimpleNamespace(text=text, start=start, end=end))
-        return [SimpleNamespace(speaker="speaker_0", tokens=emitted)]
+        if tokens:
+            self._emitted = len(result.tokens)
+            base = float(getattr(result, "start_time", 0.0) or 0.0)
+            for idx, text in enumerate(tokens):
+                start = base + float(times[idx]) if idx < len(times) else self._mel_offset * HOP_LENGTH / SAMPLE_RATE
+                end = (base + float(times[idx + 1])) if idx + 1 < len(times) else start + TOKEN_DURATION
+                if end <= start:
+                    end = start + TOKEN_DURATION
+                emitted.append(SimpleNamespace(text=text, start=start, end=end))
+        if self._diar is None:
+            return [SimpleNamespace(speaker="speaker_0", tokens=emitted)] if emitted else []
+        deltas: list = []
+        for tok in emitted:
+            if self._last_token_end is not None and tok.start - self._last_token_end >= self._diar.gap_split:
+                self._flush_burst(deltas, ongoing=False)
+                self._burst_classified = False
+            if not self._burst_classified:
+                self._burst.append(tok)
+                if tok.end - self._burst[0].start >= self._diar.burst_target:
+                    self._flush_burst(deltas, ongoing=True)
+            else:
+                if tok.end - self._last_classify_end >= self._diar.recheck_interval:
+                    window = max(self._diar.recheck_interval, self._diar.minimum_duration)
+                    self._speaker = self._classify(max(0.0, tok.end - window), tok.end)
+                    self._last_classify_end = tok.end
+                self._append_delta(deltas, self._speaker, [tok])
+            self._last_token_end = tok.end if self._last_token_end is None else max(self._last_token_end, tok.end)
+        stream_time = self._stream_samples / SAMPLE_RATE
+        silent_decode = decoded and not emitted
+        # Nemotron runs on 560 ms chunks, so between decodes stream_time can outrun
+        # the latest token by ~1 s during continuous speech. Wait for a silent decode
+        # past gap_split (or a full chunk + gap_split when decoding is inactive).
+        if final:
+            self._flush_burst(deltas, ongoing=False)
+            self._burst_classified = False
+        elif self._burst:
+            quiet = stream_time - self._burst[-1].end
+            if (silent_decode and quiet >= self._diar.gap_split) or quiet >= self._diar.gap_split + 0.8:
+                self._flush_burst(deltas, ongoing=False)
+        elif self._burst_classified and self._last_token_end is not None:
+            quiet = stream_time - self._last_token_end
+            if (silent_decode and quiet >= self._diar.gap_split) or quiet >= self._diar.gap_split + 0.8:
+                self._burst_classified = False
+        return deltas
 
 
 class OnnxAsr:
@@ -126,8 +238,8 @@ class OnnxAsr:
         self.recognizer = recognizer
         self.preprocessor_config = SimpleNamespace(hop_length=HOP_LENGTH)
 
-    def create_speaker_streaming_session(self, _diar=None, language: str | None = None):
-        return OnnxStreamingSession(self.recognizer, language=language)
+    def create_speaker_streaming_session(self, diar=None, language: str | None = None):
+        return OnnxStreamingSession(self.recognizer, diar=diar, language=language)
 
 
 class ParakeetRefiner:
@@ -159,7 +271,9 @@ def load_onnx_models(root: Path | None = None):
         sample_rate=SAMPLE_RATE,
         feature_dim=80,
     )
-    return OnnxAsr(recognizer), None
+    diar = OnnxDiarizer()
+    diar.embedder(np.zeros(SAMPLE_RATE, dtype=np.float32))
+    return OnnxAsr(recognizer), diar
 
 
 def load_local_refiner(language: str | None = None, root: Path | None = None):
