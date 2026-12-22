@@ -70,3 +70,13 @@ def test_a_run_split_between_speakers_keeps_its_spoken_order():
     deduper = EchoDeduper()
     first, overlapping = utterance("mic", "first long sentence here", 0, 9), utterance("mic", "brief aside", 2, 1)
     assert deduper.feed([first, overlapping], 0, final=True) == [first, overlapping]
+
+
+def test_a_mic_line_waits_for_the_systems_copy_still_being_finished():
+    deduper = EchoDeduper()
+    mic, system = (utterance(track, "The exact same sentence") for track in ("mic", "system"))
+    now = mic.wall.timestamp() + 5
+    assert deduper.feed([mic], now, waiting=True) == []
+    assert deduper.feed([], now + 8, waiting=True) == []
+    assert deduper.feed([system], now + 9) == [system]
+    assert deduper.feed([], now + 20) == []

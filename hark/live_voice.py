@@ -1,6 +1,7 @@
 """Low-latency mic track with an inexpensive idle gate and bounded clock mapping."""
 
 from collections import deque
+from concurrent.futures import Future
 from copy import copy
 from datetime import datetime, timedelta
 import importlib.util
@@ -28,7 +29,6 @@ EAR_STALL = 10.0  # a failed call this slow is a dead link, not a refused run
 EAR_REST = 60.0
 VOICE_END = re.compile(r"\bsend[.!?]*\s*$", re.IGNORECASE)
 VOICE_END_HOLD = .7  # seconds after a closing word, so "send it to Bob" keeps going
-VOICE_NAME = re.compile(r"\b(?:claude|cloud|clawed|claw|klaud|clot|clock|clod|claud)\b", re.IGNORECASE)
 
 
 class EarResting(Exception):
@@ -36,7 +36,7 @@ class EarResting(Exception):
 
 
 class RestingEar:
-    """Rest a dead link across every track, since each call blocks the capture loop."""
+    """Rest a dead link across every track, since the tracks share one ear."""
 
     def __init__(self, recognize):
         self.recognize = recognize
@@ -231,6 +231,17 @@ class Partial:
         self.text = text
 
 
+class _Run:
+    """A closed run waiting for its finished words."""
+
+    def __init__(self, answer, chosen, anchors, wall_clock, raw):
+        self.answer = answer  # a Future of the ear's text; None when the run had no speech
+        self.chosen = chosen
+        self.anchors = anchors
+        self.wall_clock = wall_clock
+        self.raw = raw
+
+
 class VoiceTrack(Track):
     """Keep the recognizer's state, but don't run either model on an idle mic.
 
@@ -242,6 +253,10 @@ class VoiceTrack(Track):
     A run closes on quiet since its last word, and reaches the external ear only
     if the local recognizer heard words in it. Room noise and residual call audio
     stay above the acoustic gate, so the gate can't say when speech has stopped.
+
+    With a `worker` (an executor), the ear runs beside the capture loop. A closed
+    run's raw words stay in `partial` until its finished words are ready, and runs
+    leave the track in the order they were spoken. Without one the call blocks.
     """
 
     ordered_flush = True  # External word order survives overlapping diarizer anchors.
@@ -250,7 +265,7 @@ class VoiceTrack(Track):
     tail = 3 * SAMPLE_RATE
     threshold = 10 ** (-50 / 20)
 
-    def __init__(self, *args, gate=True, refiner=None, report=None, words=VOICE_WORDS, **kwargs):
+    def __init__(self, *args, gate=True, refiner=None, report=None, words=VOICE_WORDS, worker=None, **kwargs):
         if refiner is not None and not gate:
             raise ValueError("an external voice ear requires the acoustic gate")
         kwargs.setdefault("gap", VOICE_GAP)
@@ -259,6 +274,8 @@ class VoiceTrack(Track):
         self.gate = gate
         self.refiner = refiner
         self.words = words
+        self.worker = worker
+        self._runs = deque()
         self.report = report or (lambda message: print(message, file=sys.stderr))
         self._run_start = None
         self._run_end = 0.0
@@ -283,11 +300,13 @@ class VoiceTrack(Track):
         for i in range(0, samples.size, step):
             self._step(samples[i:i + step])
             if self.refiner is not None:
-                self._ready.extend(self._flush_run())
+                self._close_run()
+                self._ready.extend(self._finished_runs())
         if final:
             self._step(samples[:0], final=True)
             if self.refiner is not None:
-                self._ready.extend(self._flush_run(force=True))
+                self._close_run(force=True)
+                self._ready.extend(self._finished_runs(wait=True))
 
     def cut(self, at):
         """Close the running speech at wall time `at`, so each side keeps its words."""
@@ -302,18 +321,27 @@ class VoiceTrack(Track):
     @property
     def partial(self):
         """Raw words for display only; never a finalized transcript line."""
+        return "\n".join([run.raw for run in self._runs if run.raw] + self._raw_lines(self.pending))
+
+    @property
+    def finishing(self):
+        """Whether a closed run still waits for its finished words."""
+        return bool(self._runs)
+
+    def _raw_lines(self, parts):
         lines = []
-        for speaker, pending in self.pending.items():
-            utterance = Track._utterance(self, speaker, pending.tokens) if pending.tokens else None
+        for speaker, part in parts.items():
+            utterance = Track._utterance(self, speaker, part.tokens) if part.tokens else None
             if utterance:
                 lines.append((utterance.start, utterance.text))
-        return "\n".join(text for _, text in sorted(lines))
+        return [text for _, text in sorted(lines)]
 
-    def _utterance(self, speaker, tokens):
+    def _utterance(self, speaker, tokens, wall_clock=None):
         utterance = super()._utterance(speaker, tokens)
         if utterance:
-            offset = self._wall_clock[0][1]
-            for boundary, value in self._wall_clock:
+            wall_clock = wall_clock or self._wall_clock
+            offset = wall_clock[0][1]
+            for boundary, value in wall_clock:
                 if boundary > utterance.start:
                     break
                 offset = value
@@ -324,14 +352,58 @@ class VoiceTrack(Track):
         out, self._ready = self._ready, []
         while self._run_start is not None:
             before = self._run_start
-            out.extend(self._flush_run(force=force))
+            self._close_run(force=force)
             if not force or self._run_start == before:
                 break
+        out.extend(self._finished_runs(wait=force))
         return out
 
-    def _flush_run(self, force=False):
+    def _ask(self, samples):
+        if self.worker is not None:
+            return self.worker.submit(self.refiner, samples)
+        answer = Future()
+        try:
+            answer.set_result(self.refiner(samples))
+        except Exception as error:
+            answer.set_exception(error)
+        return answer
+
+    def _finished_runs(self, wait=False):
+        """Utterances of the closed runs whose words are ready, in spoken order."""
+        out = []
+        while self._runs and (wait or self._runs[0].answer is None or self._runs[0].answer.done()):
+            out.extend(self._finish(self._runs[0]))
+            self._runs.popleft()
+        return out
+
+    def _finish(self, run):
+        try:
+            text = run.answer.result().strip() if run.answer else ""
+            if not text:
+                raise ValueError("empty finished text")
+        except Exception as error:
+            # External adapters may carry secrets in exception messages or URLs.
+            if run.answer and not isinstance(error, EarResting):
+                self.report(f"voice ear failed ({type(error).__name__}); writing raw recognition")
+            return [u for speaker, part in run.chosen.items()
+                    if part.tokens and (u := self._utterance(speaker, part.tokens, run.wall_clock))]
+        output, groups = [], []
+        for (speaker, tokens, _), word in _align(text, run.anchors):
+            if not groups or groups[-1][0] != speaker:
+                groups.append((speaker, [], []))
+            groups[-1][1].extend(tokens)
+            groups[-1][2].append(word)
+        for speaker, tokens, words in groups:
+            unique = sorted({id(t): t for t in tokens}.values(), key=lambda t: t.start)
+            utterance = self._utterance(speaker, unique, run.wall_clock)
+            utterance.text = " ".join(words)
+            output.append(utterance)
+        return output
+
+    def _close_run(self, force=False):
+        """Hand the current run to the ear once it has ended."""
         if self._run_start is None:
-            return []
+            return
         start = self._run_start
         clock = self.audio_samples / SAMPLE_RATE
         ends = [t.end for p in self.pending.values() for t in p.tokens]
@@ -345,14 +417,13 @@ class VoiceTrack(Track):
         last, wait = ((max(ends), base_wait if word_count >= VOICE_MIN_WORDS else short_wait) if ends
                       else (start, max(base_wait, self.tail / SAMPLE_RATE)))
         quiet = clock - last >= wait and self.processed >= last + .5
-        preview = self.partial
-        ended = VOICE_END.search(preview) and clock - last >= VOICE_END_HOLD
-        early = word_count >= self.words or VOICE_NAME.search(preview) or ended
+        ended = VOICE_END.search("\n".join(self._raw_lines(self.pending))) and clock - last >= VOICE_END_HOLD
+        early = word_count >= self.words or ended
         if self._cut is not None and self._cut <= start:
             self._cut = None
         cutting = self._cut is not None and self.processed >= self._cut + CUT_DRAIN
         if not force and not quiet and not early and not cutting and self.processed - start < self.max_len:
-            return []
+            return
         end = min(clock, self.processed if not force else clock, start + self.max_len)
         end = min(end, next((b for b, _ in self._wall_clock if start < b <= end), end))
         if cutting:
@@ -371,34 +442,13 @@ class VoiceTrack(Track):
         samples = self.audio.slice(start, audio_end)
         # Preroll can straddle a sleep boundary; an empty prefix must still advance.
         speech = anchors and samples.size and float(np.max(samples * samples)) >= self.threshold ** 2
-        try:
-            text = self.refiner(samples).strip() if speech else ""
-            if not text:
-                raise ValueError("empty finished text")
-        except Exception as error:
-            # External adapters may carry secrets in exception messages or URLs.
-            if speech and not isinstance(error, EarResting):
-                self.report(f"voice ear failed ({type(error).__name__}); writing raw recognition")
-            output = [u for speaker, part in chosen.items()
-                      if part.tokens and (u := self._utterance(speaker, part.tokens))]
-        else:
-            output, groups = [], []
-            for (speaker, tokens, _), word in _align(text, anchors):
-                if not groups or groups[-1][0] != speaker:
-                    groups.append((speaker, [], []))
-                groups[-1][1].extend(tokens)
-                groups[-1][2].append(word)
-            for speaker, tokens, words in groups:
-                unique = sorted({id(t): t for t in tokens}.values(), key=lambda t: t.start)
-                utterance = self._utterance(speaker, unique)
-                utterance.text = " ".join(words)
-                output.append(utterance)
+        self._runs.append(_Run(self._ask(samples) if speech else None, chosen, anchors,
+                               tuple(self._wall_clock), "\n".join(self._raw_lines(chosen))))
         for part in self.pending.values():
             part.tokens = [] if complete else [t for t in part.tokens if t.start >= end]
         self._run_end = end
         self._run_start = None if complete else end
         self._prune_wall_clock()
-        return output
 
     def _flush_plan(self, tracks, force, wall_times):
         cuts = super()._flush_plan(tracks, force, wall_times)
