@@ -41,6 +41,7 @@ JUMP_PAD = 8.0  # silence still fed after a skip, so pending speech closes befor
 LATE_OK = 1.0  # a device may run this far behind the wall clock before we pad
 LINK_HOLD = 15.0  # a silent phone link may still bring its audio this late
 LINK_LOOK = 1.0  # resumed phone audio waits this long to show whether it is catching up
+LINK_RESEND = 60.0  # seconds after a new sender connects in which its audio may be for earlier time
 SOUND = 1e-4  # peak amplitude above digital silence
 
 
@@ -602,7 +603,8 @@ class PhoneSource(Source):
     for `LINK_HOLD`. Audio that then comes faster than real time fills the gap itself; audio
     that resumes at real time means the gap is lost, and silence goes in before it. Audio
     later than that lands after the silence that stood in for it, so the timeline moves back
-    by as much, from where the late audio starts.
+    by as much, from where the late audio starts. The same holds for a new sender whose audio
+    is for time the old one had already filled.
     """
 
     def __init__(self, path):
@@ -613,6 +615,7 @@ class PhoneSource(Source):
         self.stand_in = 0  # samples of silence that late audio may still replace
         self.late_from = 0  # where audio after the newest silence starts
         self.moved = 0.0  # when the timeline last gained silence or moved back
+        self.sender = None  # (when, where) the newest sender's audio starts
         self.path = Path(path)
         self.sample_limit = 600 * SAMPLE_RATE  # Ten minutes of samples, independent of packet size.
         self.server = None
@@ -684,20 +687,32 @@ class PhoneSource(Source):
         return padding
 
     def _move_back(self, now, ahead):
-        """Undo stand-in silence whose audio came late; the rebases to report, if any."""
+        """Undo silence whose audio came late after all; the rebases to report, if any."""
         if now - self.moved > LINK_HOLD:
             self.stand_in = 0
-        ahead = min(ahead, self.stand_in)
+        if self.sender and now - self.sender[0] > LINK_RESEND:
+            self.sender = None
+        late_from = self.late_from
+        if self.sender and ahead > self.stand_in + LATE_OK * SAMPLE_RATE / 2:
+            # A new sender brings audio for time that the one it replaced had filled:
+            # the relay stands in silence for a quiet phone until it knows the phone is gone.
+            late_from = self.sender[1]
+        else:
+            ahead = min(ahead, self.stand_in)
         if ahead < LATE_OK * SAMPLE_RATE / 2 or now - self.moved < LATE_OK:
             return []
-        self.stand_in -= ahead
+        self.stand_in = max(0, self.stand_in - ahead)
         self.anchor -= ahead / SAMPLE_RATE
         self.jump -= ahead / SAMPLE_RATE
         self.jump_prefix = 0, self.heard
-        self.jump_clock = self.late_from, self.anchor
+        self.jump_clock = late_from, self.anchor
         self.moved = now
         log(f"phone: audio arrived {ahead / SAMPLE_RATE:.0f} s late; its times move back", file_only=True)
         return [(0, self.anchor)]
+
+    def _new_sender(self):
+        with self.queue_lock:
+            self.sender = time.time(), self.delivered + self.queued_samples
 
     def _accept(self):
         import socket
@@ -718,7 +733,7 @@ class PhoneSource(Source):
 
     def _pump(self, conn):
         log("phone: connected")
-        pending = b""
+        pending, first = b"", True
         try:
             while not self.stopping.is_set():
                 chunk = conn.recv(4 * BLOCK)
@@ -727,6 +742,9 @@ class PhoneSource(Source):
                 with self.lock:
                     if self.conn is not conn:
                         return  # replaced; the new sender owns the track
+                if first:
+                    self._new_sender()
+                    first = False
                 pending += chunk
                 n = len(pending) // 2 * 2
                 if n:

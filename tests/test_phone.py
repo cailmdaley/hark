@@ -96,10 +96,11 @@ def test_pause_mutes_a_phone_before_any_recognizer(tmp_path, monkeypatch):
     assert "# paused" in (tmp_path / "phone.txt").read_text()
 
 
-def spoken_times(monkeypatch, arrivals, until):
+def spoken_times(monkeypatch, arrivals, until, sender=None, relayed=()):
     """Drain a phone whose audio spoken at second `s` arrives at `arrivals[s]` (absent: lost).
     Returns each second's error between the time hark gives it and the time it was spoken,
-    the order they came out in, and the seconds of silence hark added."""
+    the order they came out in, and the seconds of silence hark added. A new sender takes
+    over at `sender`; `relayed` seconds of silence come from the relay as each one ends."""
     t0 = 1_700_000_000.0
     clock = [t0]
     monkeypatch.setattr("time.time", lambda: clock[0])
@@ -111,6 +112,10 @@ def spoken_times(monkeypatch, arrivals, until):
     due = sorted((at, s) for s, at in arrivals.items())
     for step in range(1, until * 20 + 1):
         clock[0] = t0 + step / 20
+        if sender == step / 20:
+            src._new_sender()
+        if step / 20 - 1 in relayed:
+            src._deliver(np.zeros(SAMPLE_RATE, np.float32))
         while due and due[0][0] <= step / 20:
             _, s = due.pop(0)
             src._deliver(np.full(SAMPLE_RATE, (s + 1) / 1024, np.float32))
@@ -169,3 +174,12 @@ def test_silence_goes_in_promptly_once_a_phone_is_gone_for_good(monkeypatch):
 def test_a_phone_that_connects_late_starts_on_the_clock(monkeypatch):
     errors, _ = spoken_times(monkeypatch, {s: s + 1 for s in range(8, 30)}, 35)
     assert max(map(abs, errors.values())) <= 1.01
+
+
+def test_a_new_sender_brings_audio_for_time_the_old_one_filled(monkeypatch):
+    # The phone drops at 5 s, quiet, and the relay sends silence for it until it is back at
+    # 13 s with everything from 5 s on.
+    arrivals = {s: s + 1 if s < 5 or s >= 13 else 13 + (s - 5) / 20 for s in range(40)}
+    arrivals = {s: max(at, max((arrivals[p] for p in range(s)), default=0)) for s, at in arrivals.items()}
+    errors, _ = spoken_times(monkeypatch, arrivals, 45, sender=13, relayed=range(5, 13))
+    assert max(map(abs, errors.values())) <= .6
