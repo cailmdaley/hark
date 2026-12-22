@@ -173,7 +173,8 @@ The 58-second upload cap leaves two seconds of headroom below a 60-second unit, 
 On desktop it captures the mic and, when available, system audio; `--voice --phone` uses the phone instead.
 The system track is an AEC reference even while its transcription is paused, which is the default unless `--system-audio` is passed.
 `VoiceTrack` uses `ultra_low` diarizer lookahead, a 5 s quiet threshold, about 200 raw words per run and a hard 75 s physical-run cap.
-Raw recognition of Claude's name closes a run early.
+The external ear works beside the capture loop, so the raw preview, mute and route cuts stay current while it finishes a run.
+A closed run's raw words stay in the preview until its finished line is written.
 Quiet closure waits until enough streaming audio has committed to drain delayed words.
 The external-ear PCM ring retains 90 s, independent of session length.
 `--settings PATH` reloads `quiet_seconds` from the launcher's JSON on file changes; `--gap` overrides it.

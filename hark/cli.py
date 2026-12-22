@@ -49,6 +49,7 @@ import sys
 import tempfile
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta
 from pathlib import Path
 
@@ -504,7 +505,11 @@ def main(argv=None):
         return backlog
 
     def ready_utterances(utterances, final=False):
-        return deduper.feed(utterances, time.time(), final=final) if deduper else utterances
+        if not deduper:
+            return utterances
+        # A mic line can't be told from an echo while the system's copy is being finished.
+        waiting = any(getattr(t, "finishing", False) for t in all_tracks if t.name == "system")
+        return deduper.feed(utterances, time.time(), final=final, waiting=waiting)
 
     def ear_notices():
         for track in all_tracks:
@@ -600,13 +605,17 @@ def main(argv=None):
                     except RuntimeError as error:
                         log(f"{error}; keeping local words")
 
+                # One worker for every track keeps the ear's load at one run at a time.
+                ear_worker = ThreadPoolExecutor(1, "hark-ear") if refiner and live else None
+
                 def local_track(src, label):
                     if args.voice and diar is None and src.name in OWN_TRACKS:
                         label = lambda _speaker: "me"
                     shared = dict(speaker_label=label, language=args.lang, mask=mask, stop=stop)
                     if args.voice or refiner:
                         src.pad_before_jump = True
-                        return VoiceTrack(src.name, asr, diar, gap=run_gap, refiner=refiner, report=log, **shared)
+                        return VoiceTrack(src.name, asr, diar, gap=run_gap, refiner=refiner, report=log,
+                                          worker=ear_worker, **shared)
                     return Track(src.name, asr, diar, gap=args.gap, **shared)
 
                 tracks = [(src, gradium.GradiumTrack(src.name, key=key, language=args.lang,

@@ -28,7 +28,8 @@ class EchoDeduper:
     """Hold mic lines briefly so either track can finish its copy first.
 
     System lines are emitted immediately. Mic lines wait three seconds after
-    finalization; the recent system cache covers the diarizer's 30 s turn limit.
+    finalization, and as long as a system run is `waiting` for its words; the
+    recent system cache covers the diarizer's 30 s turn limit.
     """
 
     def __init__(self, report=None):
@@ -36,7 +37,7 @@ class EchoDeduper:
         self.pending = []
         self.report = report or (lambda _: None)
 
-    def feed(self, utterances, now, *, final=False):
+    def feed(self, utterances, now, *, final=False, waiting=False):
         self.system.extend(u for u in utterances if u.track == "system")
         output = [u for u in utterances if u.track != "mic"]
         self.pending.extend((now, u) for u in utterances if u.track == "mic")
@@ -46,7 +47,7 @@ class EchoDeduper:
             if match:
                 self.report(f"dedupe: dropped mic echo {mic.wall:%H:%M:%S}: {mic.text!r} "
                             f"(system {match.wall:%H:%M:%S}: {match.text!r})")
-            elif final or now - at >= 3:
+            elif final or (now - at >= 3 and not waiting):
                 output.append(mic)
             else:
                 held.append((at, mic))

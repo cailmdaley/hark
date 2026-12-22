@@ -203,9 +203,9 @@ def test_voice_desktop_starts_two_voice_tracks_aec_dedupe_and_route_cuts(tmp_pat
     calls = []
     real_deduper = dedupe.EchoDeduper
     class Deduper(real_deduper):
-        def feed(self, utterances, now, final=False):
+        def feed(self, utterances, now, **kwargs):
             calls.append([u.track for u in utterances])
-            return super().feed(utterances, now, final=final)
+            return super().feed(utterances, now, **kwargs)
 
     def flush(tracks, force=False):
         result = []

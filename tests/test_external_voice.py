@@ -1,6 +1,9 @@
 """Physical-run finalization, external-ear failures and private display-only previews."""
 
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
+import threading
+
 import numpy as np
 import pytest
 
@@ -276,14 +279,14 @@ def test_external_voice_requires_acoustic_gate():
         finished_track(lambda _: "finished", gate=False)
 
 
-@pytest.mark.parametrize("raw", [" hello claw", " word" * 200])
-def test_raw_name_or_word_budget_closes_a_run_before_quiet(raw):
+@pytest.mark.parametrize("raw, closes", [(" word" * 200, True), (" the cloud and the clock", False)])
+def test_only_the_word_budget_closes_a_run_before_quiet(raw, closes):
     calls = []
     t = finished_track(lambda a: calls.append(len(a)) or "finished")
     t.session.tokens = [token(.1, .2, raw)]
     t.feed(pcm(.5, .02))
-    assert [u.text for u in flush_tracks([t])] == ["finished"]
-    assert len(calls) == 1
+    assert [u.text for u in flush_tracks([t])] == (["finished"] if closes else [])
+    assert len(calls) == closes
 
 
 def test_voice_run_defaults_and_rolling_pcm_bound():
@@ -419,3 +422,36 @@ def test_partial_holds_only_the_users_tracks():
               SimpleNamespace(name="system", partial="the television"),
               SimpleNamespace(name="phone", partial="")]
     assert own_partial(tracks) == "my words"
+
+
+def test_a_worker_keeps_the_capture_loop_running_while_the_ear_finishes():
+    release = threading.Event()
+    with ThreadPoolExecutor(1) as worker:
+        t = finished_track(lambda _: release.wait(5) and "First finished", worker=worker)
+        t.session.tokens = [token(.1, .3, " first raw")]
+        t.feed(pcm(1, .02))
+        t.feed(pcm(3))
+        assert flush_tracks([t]) == [] and t.finishing
+        assert t.partial == "first raw"  # Still pending, so a launcher holds its batch.
+        t.session.tokens.append(token(4.1, 4.3, " second raw"))
+        t.feed(pcm(1, .02))
+        assert flush_tracks([t]) == []
+        assert t.partial == "first raw\nsecond raw"
+        release.set()
+        out = flush_tracks([t], force=True)
+    assert [u.text for u in out] == ["First finished", "First finished"]
+    assert [u.start for u in out] == [.1, 4.1] and not t.partial and not t.finishing
+
+
+def test_runs_leave_a_worker_in_spoken_order_when_a_later_one_needs_no_ear():
+    release = threading.Event()
+    with ThreadPoolExecutor(1) as worker:
+        t = finished_track(lambda _: release.wait(5) and "spoken", worker=worker)
+        t.session.tokens = [token(.1, .3, " spoken")]
+        t.feed(pcm(1, .02))
+        t.feed(pcm(3))
+        t.feed(pcm(.2, .02))  # A knock: a run without words, closed at once.
+        t.feed(pcm(6))
+        assert flush_tracks([t]) == [] and t.finishing
+        release.set()
+        assert [u.text for u in flush_tracks([t], force=True)] == ["spoken"]
