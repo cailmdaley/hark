@@ -144,6 +144,9 @@ If the service changes its segmentation across that boundary, an overlapping con
 The backlog holds at most 120 seconds of audio, including the in-flight request.
 When full during realtime capture, it omits further recognition with source-interval notices rather than stopping capture or WAV recording.
 Non-realtime file input instead waits for capacity through recoverable outages; its final drain has a fixed 30-second budget.
+A phone's link stalls and then delivers its audio late, so hark leaves a stalled link's gap open for 15 s instead of padding it.
+Audio that then arrives faster than real time fills the gap; audio that resumes at real time means the gap is lost, and silence goes in before it.
+Audio later than 15 s lands after the silence that stood in for it, and hark moves the later wall times back by the same amount, so each word keeps the time it was spoken.
 Phone capture has a separate ten-minute sample-count bound, independent of relay packet size; admitted audio is drained to the WAV before a capture-overflow error surfaces.
 The worker watches advancing ASR progress and cancellation while input, a flush or EOS is outstanding.
 A flushed, idle connection can wait for the next speech burst; heartbeats without progress do not keep outstanding work alive.

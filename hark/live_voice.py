@@ -316,6 +316,8 @@ class VoiceTrack(Track):
         """Anchor resumed mic samples without moving speech buffered before sleep."""
         if not self._tail_left and not any(p.tokens for p in self.pending.values()):
             self._wall_clock = deque([self._wall_clock[-1]])
+        elif self._wall_clock[-1][0] == at:
+            self._wall_clock.pop()  # late phone audio: the same boundary, better known
         self._wall_clock.append((at, origin - self.t0.timestamp()))
 
     @property
