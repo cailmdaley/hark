@@ -5,7 +5,7 @@ from pathlib import Path
 
 import numpy as np
 
-from hark.capture import PhoneSource, to_pcm16
+from hark.capture import SAMPLE_RATE, PhoneSource, to_pcm16
 
 
 def wait_for(predicate, timeout=2.0):
@@ -94,3 +94,78 @@ def test_pause_mutes_a_phone_before_any_recognizer(tmp_path, monkeypatch):
     cli.main(["--phone", "-o", str(tmp_path / "phone")])
     assert gates == ["phone"]
     assert "# paused" in (tmp_path / "phone.txt").read_text()
+
+
+def spoken_times(monkeypatch, arrivals, until):
+    """Drain a phone whose audio spoken at second `s` arrives at `arrivals[s]` (absent: lost).
+    Returns each second's error between the time hark gives it and the time it was spoken,
+    the order they came out in, and the seconds of silence hark added."""
+    t0 = 1_700_000_000.0
+    clock = [t0]
+    monkeypatch.setattr("time.time", lambda: clock[0])
+    src = PhoneSource("/unused")
+    src._open = lambda: None
+    src.pad_before_jump = True
+    src.start()
+    walls, clocks, out = [], [(0, t0)], np.zeros(0, np.float32)
+    due = sorted((at, s) for s, at in arrivals.items())
+    for step in range(1, until * 20 + 1):
+        clock[0] = t0 + step / 20
+        while due and due[0][0] <= step / 20:
+            _, s = due.pop(0)
+            src._deliver(np.full(SAMPLE_RATE, (s + 1) / 1024, np.float32))
+        out = np.concatenate((out, src.drain(limit=SAMPLE_RATE // 2)))
+        if src.take_jump():
+            at, origin = src.jump_clock
+            clocks = [c for c in clocks if c[0] < at] + [(at, origin)]
+    errors, order = {}, []
+    for s in arrivals:
+        at = np.flatnonzero(out == np.float32((s + 1) / 1024))
+        assert at.size == SAMPLE_RATE, f"second {s} was not delivered once"
+        origin = [o for b, o in clocks if b <= at[0]][-1]
+        errors[s] = origin + at[0] / SAMPLE_RATE - (t0 + s)
+        order.append(at[0])
+    assert order == sorted(order)
+    return errors, src.stats["padded"] / SAMPLE_RATE
+
+
+def test_steady_phone_audio_needs_no_silence(monkeypatch):
+    errors, padded = spoken_times(monkeypatch, {s: s + 1 for s in range(20)}, 20)
+    assert padded == 0 and max(map(abs, errors.values())) < 0.01
+
+
+def test_a_stalled_link_that_catches_up_keeps_every_word_and_its_time(monkeypatch):
+    # Seconds 5 to 14 arrive together at 15 s; the link then runs on.
+    arrivals = {s: s + 1 if s < 5 or s >= 14 else 15 + (s - 5) / 20 for s in range(40)}
+    arrivals = {s: max(at, max((arrivals[p] for p in range(s)), default=0)) for s, at in arrivals.items()}
+    errors, padded = spoken_times(monkeypatch, arrivals, 45)
+    assert padded == 0 and max(map(abs, errors.values())) < 0.01
+
+
+def test_audio_lost_on_a_dropped_link_is_silence_where_it_was_lost(monkeypatch):
+    arrivals = {s: s + 1 for s in range(40) if not 5 <= s < 12}
+    errors, padded = spoken_times(monkeypatch, arrivals, 45)
+    assert 6 <= padded <= 7 and max(map(abs, errors.values())) <= 1.01
+
+
+def test_audio_later_than_the_hold_still_gets_the_time_it_was_spoken(monkeypatch):
+    # 40 s offline, then its audio at ten times real time.
+    arrivals = {s: s + 1 if s < 5 or s >= 49 else 45 + (s - 5) / 10 for s in range(80)}
+    errors, _ = spoken_times(monkeypatch, arrivals, 85)
+    assert max(abs(errors[s]) for s in (*range(5), *range(5, 80))) <= 1.1
+
+
+def test_repeated_stalls_never_add_up(monkeypatch):
+    arrivals = {s: s + 1 if s % 10 < 6 else (s // 10 + 1) * 10 for s in range(200)}
+    errors, padded = spoken_times(monkeypatch, arrivals, 205)
+    assert padded == 0 and max(map(abs, errors.values())) < 0.01
+
+
+def test_silence_goes_in_promptly_once_a_phone_is_gone_for_good(monkeypatch):
+    _, padded = spoken_times(monkeypatch, {s: s + 1 for s in range(5)}, 30)
+    assert padded >= 23
+
+
+def test_a_phone_that_connects_late_starts_on_the_clock(monkeypatch):
+    errors, _ = spoken_times(monkeypatch, {s: s + 1 for s in range(8, 30)}, 35)
+    assert max(map(abs, errors.values())) <= 1.01

@@ -39,6 +39,7 @@ def test_default_phone_gaps_share_request_and_preserve_wav_jsonl_and_disjoint_sa
         tmp_path, monkeypatch):
     clock = [1000.]
     monkeypatch.setattr("hark.capture.time.time", lambda: clock[0])
+    monkeypatch.setattr("hark.capture.LINK_HOLD", 0.)  # every gap here is lost for good
     plans = [[("first", .32, 2.32), ("joined", .32, 5.44)], [("third", .32, 1.32)]]
     embedded = []
     with tempfile.TemporaryDirectory(prefix="hk-phone-", dir="/tmp") as home, MockGradium(plans=plans) as mock:

@@ -39,6 +39,8 @@ STALL_SEC = 5.0
 JUMP_SEC = 30.0  # a wall-clock deficit this large is a suspend or stall, not jitter: skip it
 JUMP_PAD = 8.0  # silence still fed after a skip, so pending speech closes before the timeline moves
 LATE_OK = 1.0  # a device may run this far behind the wall clock before we pad
+LINK_HOLD = 15.0  # a silent phone link may still bring its audio this late
+LINK_LOOK = 1.0  # resumed phone audio waits this long to show whether it is catching up
 SOUND = 1e-4  # peak amplitude above digital silence
 
 
@@ -215,32 +217,37 @@ class Source:
             got += block.size
             if arrived is not None:
                 self.heard = self.delivered + got, arrived
-        if self.live and self.anchor is not None and not self.error:
-            if self.queue.empty() and not jumped:
-                behind = (time.time() - self.anchor) * SAMPLE_RATE - self.delivered - got
-            else:
-                behind = 0
-            if behind > JUMP_SEC * SAMPLE_RATE:
-                skipped = behind - JUMP_PAD * SAMPLE_RATE
-                self.anchor += skipped / SAMPLE_RATE
-                self.jump += skipped / SAMPLE_RATE
-                jumped = True
-                self.rebases.append((got, self.anchor))
-                behind -= skipped
-                log(f"{self.name}: wall clock ran {skipped / SAMPLE_RATE:.0f} s ahead of the audio "
-                    "(system sleep?); skipping the gap")
-            if behind > LATE_OK * SAMPLE_RATE:
-                padding = np.zeros(int(behind - LATE_OK * SAMPLE_RATE / 2), np.float32)
+        if self.live and self.anchor is not None and not self.error and not jumped and self.queue.empty():
+            padding = self._fill(got)
+            if padding.size:
                 blocks.append(padding)
-                if jumped and self.pad_before_jump:
-                    # No post-wake block has arrived; queued device audio is still pre-sleep.
-                    self.jump_prefix = got, self.heard
-                    end = self.delivered + got + padding.size
-                    self.jump_clock = end, time.time() - end / SAMPLE_RATE
-                self.stats["padded"] += padding.size
         out = np.concatenate(blocks) if blocks else np.zeros(0, np.float32)
         self.delivered += out.size
         return out
+
+    def _fill(self, got, queued=0):
+        """Silence that brings the timeline, `got` samples past `delivered`, near the wall clock,
+        leaving room for `queued` samples to follow it."""
+        behind = (time.time() - self.anchor) * SAMPLE_RATE - self.delivered - got - queued
+        jumped = behind > JUMP_SEC * SAMPLE_RATE
+        if jumped:
+            skipped = behind - JUMP_PAD * SAMPLE_RATE
+            self.anchor += skipped / SAMPLE_RATE
+            self.jump += skipped / SAMPLE_RATE
+            self.rebases.append((got, self.anchor))
+            behind -= skipped
+            log(f"{self.name}: wall clock ran {skipped / SAMPLE_RATE:.0f} s ahead of the audio "
+                "(system sleep?); skipping the gap")
+        if behind <= LATE_OK * SAMPLE_RATE:
+            return np.zeros(0, np.float32)
+        padding = np.zeros(int(behind - LATE_OK * SAMPLE_RATE / 2), np.float32)
+        if jumped and self.pad_before_jump:
+            # No post-wake block has arrived; queued device audio is still pre-sleep.
+            self.jump_prefix = got, self.heard
+            end = self.delivered + got + padding.size
+            self.jump_clock = end, time.time() - end / SAMPLE_RATE
+        self.stats["padded"] += padding.size
+        return padding
 
     def _open(self):
         raise NotImplementedError
@@ -587,12 +594,25 @@ class PhoneSource(Source):
 
     hark listens at `path`; whoever relays the phone (the Shuttle board's phone page)
     connects and writes raw PCM. One sender at a time: a new connection (the page
-    reloaded, the phone reconnected) replaces the old one. Between senders `drain` pads
-    the gap with silence, and a long one reaches the transcript as `# phone lost at …`.
+    reloaded, the phone reconnected) replaces the old one. A lost sender's gap is padded
+    with silence, and a long one reaches the transcript as `# phone lost at …`.
+
+    A mobile link stalls and then brings its audio late, and the wall time of a word is the
+    time it was spoken, not the time it arrived. So `drain` leaves a stalled link's gap open
+    for `LINK_HOLD`. Audio that then comes faster than real time fills the gap itself; audio
+    that resumes at real time means the gap is lost, and silence goes in before it. Audio
+    later than that lands after the silence that stood in for it, so the timeline moves back
+    by as much, from where the late audio starts.
     """
 
     def __init__(self, path):
         super().__init__("phone")
+        self.stalled = False  # a gap is open that late audio may still fill
+        self.look = None  # (when, samples owed) as resumed audio was last judged
+        self.catching_up = False
+        self.stand_in = 0  # samples of silence that late audio may still replace
+        self.late_from = 0  # where audio after the newest silence starts
+        self.moved = 0.0  # when the timeline last gained silence or moved back
         self.path = Path(path)
         self.sample_limit = 600 * SAMPLE_RATE  # Ten minutes of samples, independent of packet size.
         self.server = None
@@ -611,6 +631,73 @@ class PhoneSource(Source):
         self.server.settimeout(0.5)
         threading.Thread(target=self._accept, daemon=True).start()
         log(f"phone: waiting for audio at {self.path}")
+
+    def drain(self, limit=2 * SAMPLE_RATE):
+        if not self.live or self.anchor is None or self.error:
+            return super().drain(limit)
+        now = time.time()
+        with self.queue_lock:
+            queued = self.queued_samples
+        owed = (now - self.anchor) * SAMPLE_RATE - self.delivered - queued
+        moved_back = self._move_back(now, -owed)
+        gap = np.zeros(0, np.float32)
+        if owed <= LATE_OK * SAMPLE_RATE:
+            self.stalled = self.catching_up = False
+            self.look = None
+        elif now - self.last_audio >= LATE_OK:
+            self.catching_up, self.look = False, None
+        elif self.stalled and np.isfinite(limit):
+            if self.look is None:
+                self.look = now, owed
+            since, before = self.look
+            if now - since >= LINK_LOOK:
+                self.catching_up = before - owed >= LINK_LOOK * SAMPLE_RATE / 4
+                self.look = now, owed
+                if not self.catching_up:
+                    self.stalled, self.look = False, None
+                    gap = self._stand_in(0, queued)
+            elif not self.catching_up:
+                self.rebases = []
+                return gap
+        gap_rebases = self.rebases if gap.size else []
+        self.delivered += gap.size
+        out = super().drain(limit)
+        self.rebases = moved_back + gap_rebases + [(at + gap.size, base) for at, base in self.rebases]
+        return np.concatenate((gap, out)) if gap.size else out
+
+    def _fill(self, got, queued=0):
+        behind = (time.time() - self.anchor) * SAMPLE_RATE - self.delivered - got
+        # Before the first audio nothing is late: the phone has not connected yet.
+        if self.heard[0] and time.time() - self.last_audio < LINK_HOLD:
+            self.stalled = self.stalled or behind > LATE_OK * SAMPLE_RATE
+            return np.zeros(0, np.float32)
+        return self._stand_in(got, queued)
+
+    def _stand_in(self, got, queued):
+        """Silence for audio given up on, remembered in case it arrives after all."""
+        anchor = self.anchor
+        padding = super()._fill(got, queued)
+        if padding.size:
+            self.stand_in += padding.size + round((self.anchor - anchor) * SAMPLE_RATE)
+            self.late_from = self.delivered + got + padding.size
+            self.moved = time.time()
+        return padding
+
+    def _move_back(self, now, ahead):
+        """Undo stand-in silence whose audio came late; the rebases to report, if any."""
+        if now - self.moved > LINK_HOLD:
+            self.stand_in = 0
+        ahead = min(ahead, self.stand_in)
+        if ahead < LATE_OK * SAMPLE_RATE / 2 or now - self.moved < LATE_OK:
+            return []
+        self.stand_in -= ahead
+        self.anchor -= ahead / SAMPLE_RATE
+        self.jump -= ahead / SAMPLE_RATE
+        self.jump_prefix = 0, self.heard
+        self.jump_clock = self.late_from, self.anchor
+        self.moved = now
+        log(f"phone: audio arrived {ahead / SAMPLE_RATE:.0f} s late; its times move back", file_only=True)
+        return [(0, self.anchor)]
 
     def _accept(self):
         import socket
