@@ -414,6 +414,21 @@ def test_a_short_run_waits_twice_the_quiet_for_context(monkeypatch):
     assert flush_tracks([t]) and len(calls) == 1
 
 
+@pytest.mark.parametrize("words", [1, 3])
+@pytest.mark.parametrize("gap", [5, 8, 10])
+def test_words_are_finished_before_the_quiet_setting_sends_them(monkeypatch, gap, words):
+    monkeypatch.setattr("hark.live_voice.VOICE_MIN_WORDS", 3)
+    calls = []
+    t = finished_track(lambda a: calls.append(len(a)) or "finished", gap=gap)
+    t.session.tokens = [token(.1 * i, .1 * i + .1) for i in range(words)]
+    t.feed(pcm(.5, .02))
+    t.feed(pcm(3))
+    assert not calls  # A pause for thought is not the end of a run.
+    t.feed(pcm(gap - 3.5))
+    assert len(calls) == 1 and [u.text for u in flush_tracks([t])] == ["finished"]
+    assert not t.partial
+
+
 def test_partial_holds_only_the_users_tracks():
     from types import SimpleNamespace
     from hark.cli import own_partial

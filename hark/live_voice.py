@@ -27,6 +27,8 @@ VOICE_LATENCY = "ultra_low"
 CUT_DRAIN = 1.0  # delayed words before a route switch land within this much model audio
 EAR_STALL = 10.0  # a failed call this slow is a dead link, not a refused run
 EAR_REST = 60.0
+EAR_LEAD = 1.5  # finish a run's words this long before a launcher's quiet setting sends them
+EAR_PAUSE = 4.0  # the shortest pause a lead may leave; quicker settings keep their own
 VOICE_END = re.compile(r"\bsend[.!?]*\s*$", re.IGNORECASE)
 VOICE_END_HOLD = .7  # seconds after a closing word, so "send it to Bob" keeps going
 
@@ -414,8 +416,11 @@ class VoiceTrack(Track):
         # Cap the run-close wait at VOICE_GAP (and short-run wait at 2*VOICE_GAP,
         # never exceeding a larger launcher quiet_seconds) so long delivery pauses
         # never turn into 30 s transcription stalls while Shuttle buffers turns.
-        base_wait = min(self.gap, VOICE_GAP)
-        short_wait = min(2 * base_wait, max(self.gap, 4.0))
+        # Shuttle sends once the quiet setting has passed and the words are
+        # finished, so the ear starts EAR_LEAD early and adds nothing to the wait.
+        lead = max(self.gap - EAR_LEAD, EAR_PAUSE)
+        base_wait = min(self.gap, VOICE_GAP, lead)
+        short_wait = min(2 * min(self.gap, VOICE_GAP), lead)
         last, wait = ((max(ends), base_wait if word_count >= VOICE_MIN_WORDS else short_wait) if ends
                       else (start, max(base_wait, self.tail / SAMPLE_RATE)))
         quiet = clock - last >= wait and self.processed >= last + .5
